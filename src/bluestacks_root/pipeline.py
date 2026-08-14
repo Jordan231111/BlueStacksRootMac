@@ -293,16 +293,30 @@ class Pipeline:
                 if value.get("rooted") is True
             )
             if recorded_rooted:
-                if not host_was_patched:
+                recorded_initrd = state_data.get("initrd", {})
+                app_update_replaced_hook = (
+                    not host_was_patched
+                    and recorded_initrd.get("path") == str(self.layout.initrd)
+                    and bool(recorded_initrd.get("app_version"))
+                    and recorded_initrd.get("app_version") != self.layout.version
+                )
+                if not host_was_patched and not app_update_replaced_hook:
                     raise ValidationError(
                         "recorded rooted instances exist but the managed host hook is absent: "
                         + ", ".join(recorded_rooted)
                     )
-                recorded_payload = state_data.get("initrd", {}).get("payload_sha256")
+                recorded_payload = recorded_initrd.get("payload_sha256")
                 if recorded_payload != payload.apk_sha256:
                     raise ValidationError(
                         "refusing to replace the shared Magisk payload while rooted "
                         "instances depend on it; unroot or full-scrub first"
+                    )
+                if app_update_replaced_hook:
+                    self.log(
+                        "[~] BlueStacks app version changed from "
+                        f"{recorded_initrd['app_version']} to {self.layout.version}; "
+                        "capturing the structurally validated replacement initramfs "
+                        "as the new rollback baseline"
                     )
             # Prove the complete structural transformation before installing an
             # app or request marker in the guest.

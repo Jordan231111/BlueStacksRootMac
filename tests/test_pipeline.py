@@ -182,6 +182,58 @@ class PipelinePureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValidationError, "shared Magisk payload"):
                 pipeline.root("Test", changed.apk_path)
 
+    def test_root_refuses_missing_hook_without_app_update(self):
+        layout, instance, payload, state = self._operation_fixture()
+        state.save(
+            {
+                "schema": 1,
+                "instances": {"Test": {"rooted": True}},
+                "initrd": {
+                    "path": str(layout.initrd),
+                    "app_version": layout.version,
+                    "payload_sha256": payload.apk_sha256,
+                },
+            }
+        )
+        pipeline = Pipeline(layout, state)
+        with (
+            patch("bluestacks_root.pipeline.select_instance", return_value=instance),
+            patch("bluestacks_root.pipeline.extract_magisk", return_value=payload),
+        ):
+            with self.assertRaisesRegex(ValidationError, "managed host hook is absent"):
+                pipeline.root("Test", payload.apk_path)
+
+    def test_root_accepts_missing_hook_after_app_update(self):
+        layout, instance, payload, state = self._operation_fixture()
+        state.save(
+            {
+                "schema": 1,
+                "instances": {"Test": {"rooted": True}},
+                "initrd": {
+                    "path": str(layout.initrd),
+                    "app_version": "1.2.2",
+                    "payload_sha256": payload.apk_sha256,
+                },
+            }
+        )
+        pipeline = Pipeline(layout, state)
+        with (
+            patch("bluestacks_root.pipeline.select_instance", return_value=instance),
+            patch("bluestacks_root.pipeline.extract_magisk", return_value=payload),
+            patch("bluestacks_root.pipeline.stop"),
+            patch("bluestacks_root.pipeline.AdbSession"),
+            patch.object(pipeline, "_online_stage_request"),
+            patch.object(
+                pipeline,
+                "_host_patch",
+                side_effect=ValidationError("simulated host failure"),
+            ),
+            patch.object(pipeline, "_discard_staged_online") as discard,
+        ):
+            with self.assertRaisesRegex(ValidationError, "simulated host failure"):
+                pipeline.root("Test", payload.apk_path)
+        discard.assert_called_once_with(instance, "example.magisk", uninstall=False)
+
     def test_unroot_refuses_unprovable_cleanup_without_host_hook(self):
         layout, instance, _, state = self._operation_fixture()
         state.save(
