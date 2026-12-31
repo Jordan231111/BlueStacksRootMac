@@ -20,7 +20,7 @@ class BlueStacksConfig:
         self.path = path.resolve()
         if not self.path.is_file():
             raise ValidationError(f"BlueStacks configuration not found: {self.path}")
-        self.raw = self.path.read_text(encoding="utf-8")
+        self.raw = self.path.read_bytes().decode("utf-8")
         self.values = self._parse(self.raw)
         if not any(key.startswith("bst.instance.") for key in self.values):
             raise ValidationError(f"file is not a BlueStacks instance configuration: {self.path}")
@@ -46,13 +46,15 @@ class BlueStacksConfig:
         return self.values[key]
 
     def set_many(self, updates: Mapping[str, str], *, require_existing: bool = True) -> None:
-        raw = self.path.read_text(encoding="utf-8")
+        raw = self.path.read_bytes().decode("utf-8")
         for key, value in updates.items():
             if "\n" in value or "\r" in value or '"' in value:
                 raise ValidationError(f"unsafe BlueStacks config value for {key}")
-            pattern = re.compile(rf'(?m)^{re.escape(key)}\s*=\s*".*"\s*$')
+            pattern = re.compile(
+                rf'(?m)^({re.escape(key)}[ \t]*=[ \t]*")[^\r\n]*("[ \t]*)(?=\r?$)'
+            )
             replacement = f'{key}="{value}"'
-            raw, count = pattern.subn(replacement, raw)
+            raw, count = pattern.subn(lambda m: m[1] + value + m[2], raw)
             if count == 0:
                 if require_existing:
                     raise ValidationError(f"BlueStacks config key is missing: {key}")
@@ -61,6 +63,11 @@ class BlueStacksConfig:
                 raw += replacement + "\n"
             elif count != 1:
                 raise ValidationError(f"BlueStacks config key is duplicated: {key}")
+        self._parse(raw)
+        if self.path.read_bytes().decode("utf-8") != self.raw:
+            raise ValidationError("Configuration changed while applying settings")
+        if raw == self.raw:
+            return
         self._atomic_write(raw)
         self.raw = raw
         self.values = self._parse(raw)

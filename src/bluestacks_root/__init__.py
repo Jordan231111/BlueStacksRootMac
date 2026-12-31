@@ -1,3 +1,3 @@
-"""BlueStacks Air Magisk rooter for macOS."""
+"""BlueStacks Air and Desktop Magisk rooter for macOS."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

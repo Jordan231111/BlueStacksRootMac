@@ -1,25 +1,31 @@
 # Windows-to-macOS Parity
 
-The macOS port preserves outcomes and transaction boundaries rather than transplanting Windows-only disk formats and executables.
+The SwiftUI app and the standalone CLI share one Python engine. The engine pairs each installation with its own player, configuration, boot image and recovery store.
 
 | `blueStackRoot.cmd` behavior | macOS implementation |
 |---|---|
-| Registry/custom `DataDir` and install discovery | App-bundle metadata, running processes, Spotlight, config/Engine validation, plus exact `--app` and `--data-dir` overrides |
-| Android-version menu and most-recent instance resolution | Enumerates every initialized `data.qcow2` instance; accepts dynamic internal/display names and uses last activity only when no explicit instance is given |
+| Registry/custom `DataDir` and install discovery | Bundle identity, process and Spotlight candidates, runtime and data validation, plus exact `--app` and `--data-dir` overrides |
+| Android-version menu and most-recent instance resolution | Discovers initialized data disks, accepts internal and unique display names, and stops on ambiguity |
 | BlueStacks-owned ADB with stale-transport healing | Bundled `hd-adb`, isolated random ADB server port, dynamic guest-port evidence, reconnects, and three stable shell probes |
 | One embedded Magisk APK | APK embedded in the native one-file build, with adjacent/explicit override support and extraction validation |
-| `Root.vhd` system hook plus `HD-Player.exe` integrity patch | BlueStacks Air’s structurally validated shared initramfs is patched with a managed early-boot hook; no Mac player-binary patch is required |
-| Prep | Stop only BlueStacks bundle processes, preserve an immutable content-addressed factory image, construct and hash-check the new initramfs, then atomically install it |
+| `Root.vhd` system hook plus `HD-Player.exe` integrity patch | Air and Desktop use separate validated boot images. The Desktop guest startup import is checked against its installed guest image before staging |
+| Prep | Stop only the selected player, preserve an immutable content-addressed factory image, construct and hash-check the new initramfs, then atomically install it |
 | Data | Ordinary ADB shell installs the manager and writes a per-instance request; PID 1 atomically populates Magisk data and creates the private gate |
 | Clean | Removes request state and proves there is no bootstrap `su` or script trace |
-| Finalize | Forces BlueStacks’ per-instance/global built-in root settings off while retaining ADB access |
+| Finalize | Forces BlueStacks’ per-instance/global built-in root settings off and restores the previous ADB setting after verification |
 | Verify | Cold boot; prove UID 0 through Magisk, daemon/app/databin version alignment, manager presence, gate/policy presence, no competing `su`, no bootstrap trace, and built-in root off |
 | Per-instance undo | Early privileged cleanup removes that data disk’s gate, Magisk data/database/modules/scripts, then emits a consumed attestation; manager uninstall is verified |
-| Full host scrub | Attests cleanup of all initialized instances before restoring the byte-exact factory backup (or safely removing only the managed hook) |
+| Full installation restore | Attests cleanup of all initialized instances before restoring the byte-exact factory backup (or safely removing only the managed hook) |
 | Antivirus exclusions and false-positive remediation | Deliberately omitted at the user’s request; no Defender/SmartScreen equivalent is manipulated |
 
 ## Version adaptability
 
 There are no BlueStacks version numbers, fixed install paths, fixed instance names, or fixed ADB ports in the compatibility logic. “Version-adaptive” means the tool follows metadata and structural invariants and fails closed when those invariants change. It cannot honestly guarantee an unseen future format; it guarantees that an unknown format is rejected before a host write instead of being guessed at.
 
-The current payload is ARM64, so an initialized guest reporting any other primary ABI is rejected before the initramfs is patched.
+The current payload is ARM64. Unsupported guest ABIs stop the operation before the boot image changes.
+
+## Air and Desktop
+
+Air ships the player, images and tools together. Desktop uses a launcher that refers to a separate runtime, a shared machine configuration and a private configuration for each user instance. Discovery reads the literal runtime path without evaluating the launcher. The machine template is never offered as an initialized Desktop. An operation requires the selected player to own the expected disk and ADB port.
+
+The GUI invokes only its private packaged engine. Confirmation includes the installation and instance identity. Read-only discovery, status and diagnostics require no authorization. Actual image changes use the system administrator dialog with a fixed operation and separately quoted arguments. Before committing, the operation checks source, destination and backup hashes, preserves owner and mode, and verifies the resulting file. The standalone CLI can use its existing Terminal authorization flow.

@@ -50,7 +50,7 @@ def _report(output: Path, kind: str) -> str:
     return digest
 
 
-def build_native(output: Path) -> str:
+def build_native(output: Path, identity: str = "") -> str:
     """Build a Mach-O executable that does not require an installed Python."""
 
     _validate_inputs()
@@ -91,6 +91,7 @@ def build_native(output: Path) -> str:
             "--noconfirm",
             "--clean",
             "--onefile",
+            *(["--codesign-identity", identity] if identity else []),
             "--name",
             output.name,
             "--paths",
@@ -167,7 +168,7 @@ def main() -> int:
     parser.add_argument("--format", choices=("native", "zipapp"), default="native")
     args = parser.parse_args()
     if args.format == "native":
-        build_native(args.output)
+        build_native(args.output, os.environ.get("BSR_SIGN_IDENTITY", ""))
     else:
         build_zipapp(args.output)
     return 0

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 - 2026-12-31
+
+- Manage BlueStacks Desktop (Android 16) and BlueStacks Air in one native Mac app. Python and Magisk are included.
+- Choose an instance, follow progress and see the verified result after restart.
+- Keep Air and Desktop backups separate. Existing Air backups are preserved, and the app restores your previous ADB setting.
+
 ## 0.1.0 - 2026-07-13
 
 - Initial macOS adaptation of the Prep → Data → Clean → Finalize → Verify pipeline.

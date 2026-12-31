@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+from contextlib import contextmanager
 from pathlib import Path
 import re
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from .adb import AdbSession
 from .config import BlueStacksConfig
 from .discovery import discover_instances, select_instance
 from .errors import BlueStacksRootError, CommandError, ValidationError
-from .initrd import is_patched, patch_initrd, sha256, unpatch_initrd
-from .lifecycle import stop
+from .initrd import desktop_init_import, is_patched, patch_initrd, sha256, unpatch_initrd
+from .lifecycle import stop, processes
 from .models import BlueStacksLayout, Instance
 from .payload import MagiskPayload, extract_magisk, validate_package_name
 from .state import StateStore, file_sha256, privileged_replace
@@ -44,32 +45,70 @@ class Pipeline:
         *,
         timeout: int = 300,
         log=print,
+        native_authorization: bool = False,
+        preflight=None,
+        progress=None,
     ):
         self.layout = layout
         self.state = state
         self.timeout = timeout
         self.log = log
+        self.native_authorization = native_authorization
+        self.preflight = preflight
+        self.progress = progress
+        self.init_import = "/init.bst.rc"
+        self._manager_touched = False
+
+    def _phase(self, name: str, detail: str) -> None:
+        if self.progress:
+            self.progress(name, detail)
+        else:
+            self.log(f"==== {name.upper()} ({detail}) ====")
+
+    @contextmanager
+    def _operation(self, *, recovery: bool = False) -> Iterator[None]:
+        with self.state.lock():
+            if self.preflight:
+                self.preflight()
+            if self.state.load().get("transaction") and not recovery:
+                raise ValidationError("An operation was interrupted. Review recovery before continuing.")
+            yield
 
     def _config_for_operation(self, instance: Instance) -> Tuple[BlueStacksConfig, Dict[str, str]]:
-        config = BlueStacksConfig(self.layout.conf)
-        keys = [
-            "bst.enable_adb_access",
-            f"bst.instance.{instance.name}.enable_root_access",
-        ]
-        if "bst.feature.rooting" in config.values:
-            keys.append("bst.feature.rooting")
-        snapshot = config.snapshot(keys)
-        updates = {
-            "bst.enable_adb_access": "1",
-            f"bst.instance.{instance.name}.enable_root_access": "0",
-        }
-        if "bst.feature.rooting" in config.values:
-            updates["bst.feature.rooting"] = "0"
+        config = BlueStacksConfig(self.layout.instance_conf(instance.name))
+        if self.layout.product == "desktop":
+            machine = BlueStacksConfig(self.layout.conf)
+            if machine.get("bst.feature.rooting") != "0" or machine.get("bst.enable_adb_remote_access") != "0":
+                raise ValidationError("Disable built-in root and remote debugging in Desktop first.")
+        updates = config.root_updates(instance.name, False)
+        updates[self.layout.adb_key(instance.name)] = "1"
+        snapshot = config.snapshot(updates)
         config.set_many(updates)
         return config, snapshot
 
-    def _restore_config(self, snapshot: Dict[str, str]) -> None:
-        BlueStacksConfig(self.layout.conf).set_many(snapshot)
+    def _restore_adb(self, instance: Instance, snapshot: Dict[str, str]) -> None:
+        key = self.layout.adb_key(instance.name)
+        if snapshot[key] != "1":
+            stop(self.layout, instance)
+            BlueStacksConfig(self.layout.instance_conf(instance.name)).set_many({key: snapshot[key]})
+            self.log("[+] Restored the prior ADB setting")
+
+    @contextmanager
+    def _connection(self, instance: Instance) -> Iterator[None]:
+        stop(self.layout, instance)
+        _, snapshot = self._config_for_operation(instance)
+        try:
+            yield
+        finally:
+            self._restore_adb(instance, snapshot)
+
+    def _replace(self, path: Path, digest: str, before: str, backup: Path,
+                 operation: str = "install") -> None:
+        if processes(self.layout):
+            raise ValidationError("The selected installation restarted. The boot image was not replaced.")
+        privileged_replace(path, self.layout.initrd, digest, self.log,
+                           before_sha256=before, backup=backup, native=self.native_authorization,
+                           product=self.layout.product, operation=operation)
 
     def _baseline_for_patch(
         self, current: bytes, was_patched: bool, state_data: Dict
@@ -102,6 +141,8 @@ class Pipeline:
                 raise ValidationError("the recorded factory initramfs backup contains a hook")
             return baseline, backup
 
+        if was_patched and self.layout.product == "desktop":
+            raise ValidationError("Missing the original Desktop backup for this installation")
         baseline = unpatch_initrd(current) if was_patched else current
         return baseline, self.state.backup_bytes(baseline)
 
@@ -110,7 +151,7 @@ class Pipeline:
         was_patched = is_patched(current)
         pristine, backup = self._baseline_for_patch(current, was_patched, state_data)
         previous_backup = self.state.backup_bytes(current)
-        patched = patch_initrd(current, payload)
+        patched = patch_initrd(current, payload, init_import=self.init_import)
         patched_sha = sha256(patched)
         staged = self.state.stage_bytes(patched, f"initrd-{patched_sha}.img")
         info = {
@@ -124,10 +165,11 @@ class Pipeline:
             "previous_sha256": sha256(current),
             "previous_backup": str(previous_backup),
         }
-        state_data["transaction"] = {"phase": "installing-host-patch", "initrd": info}
+        state_data["transaction"] = {**state_data.get("transaction", {}),
+                                     "phase": "installing-host-patch", "initrd": info}
         self.state.save(state_data)
-        if file_sha256(self.layout.initrd) != patched_sha:
-            privileged_replace(staged, self.layout.initrd, patched_sha, self.log)
+        if sha256(current) != patched_sha:
+            self._replace(staged, patched_sha, sha256(current), previous_backup)
         if not is_patched(self.layout.initrd.read_bytes()):
             raise ValidationError("installed initramfs does not contain the managed hook")
         state_data["initrd"] = {
@@ -147,7 +189,10 @@ class Pipeline:
                 "cannot roll back: pre-transaction initramfs backup is missing or damaged"
             )
         if file_sha256(self.layout.initrd) != expected:
-            privileged_replace(backup, self.layout.initrd, expected, self.log)
+            current = self.layout.initrd.read_bytes()
+            if sha256(current) != info["patched_sha256"]:
+                raise ValidationError("The installation changed. Refusing to overwrite a different image.")
+            self._replace(backup, expected, info["patched_sha256"], self.state.backup_bytes(current), "rollback")
         restored_patched = is_patched(self.layout.initrd.read_bytes())
         if restored_patched != bool(info["was_patched"]):
             raise ValidationError(
@@ -165,7 +210,16 @@ class Pipeline:
                 f"unsupported BlueStacks guest ABI {abi!r}; this payload is ARM64"
             )
         self.log(f"[+] target guest: Android {release}, {abi}")
+        if self.layout.product == "desktop":
+            image = (self.layout.initrd.parent.parent / "guest-image").read_text().strip()
+            imports = adb.shell("grep '^import ' /system/etc/init/hw/init.rc")
+            self.init_import = desktop_init_import(imports, image)
+            if adb.shell(f"test -f {self.init_import} && echo PRESENT").strip() != "PRESENT":
+                raise ValidationError("The imported Desktop startup file is missing")
+            patch_initrd(self.layout.initrd.read_bytes(), payload, init_import=self.init_import)
+            self.log(f"[+] Confirmed Desktop startup import {self.init_import}")
         self.log("[*] installing Magisk manager APK")
+        self._manager_touched = True
         self.log(f"    {adb.install(payload.apk_path)}")
         package_path = ""
         for _ in range(20):
@@ -239,11 +293,8 @@ class Pipeline:
         """Remove an unconsumed request after restoring the prior host image."""
 
         package_name = validate_package_name(package_name)
-        stop(self.layout)
-        config = BlueStacksConfig(self.layout.conf)
-        updates = {"bst.enable_adb_access": "1"}
-        updates.update(config.root_updates(instance.name, False))
-        config.set_many(updates)
+        stop(self.layout, instance)
+        self._config_for_operation(instance)
         try:
             with AdbSession(self.layout, self.log) as adb:
                 adb.wait_for_instance(instance, timeout=self.timeout)
@@ -265,7 +316,7 @@ class Pipeline:
                             f"staged manager uninstall did not persist: {remains}"
                         )
         finally:
-            stop(self.layout)
+            stop(self.layout, instance)
 
     @staticmethod
     def _transaction_initrd(state_data: Dict) -> Optional[Dict]:
@@ -278,11 +329,11 @@ class Pipeline:
     def root(self, instance_name: Optional[str], apk_path: Path) -> VerifyResult:
         instance = select_instance(self.layout, instance_name)
         payload = extract_magisk(apk_path, self.layout.aapt)
-        self.log(f"[*] BlueStacks Air {self.layout.version}: {self.layout.app}")
+        self.log(f"[*] {self.layout.title} {self.layout.version}: {self.layout.app}")
         self.log(f"[*] selected instance: {instance.display_name} ({instance.name})")
         self.log(f"[*] Magisk APK SHA-256: {payload.apk_sha256}")
 
-        with self.state.lock():
+        with self._operation():
             state_data = self.state.load()
             prior_state = copy.deepcopy(state_data)
             current = self.layout.initrd.read_bytes()
@@ -321,9 +372,12 @@ class Pipeline:
             # Prove the complete structural transformation before installing an
             # app or request marker in the guest.
             patch_initrd(current, payload)
-            stop(self.layout)
+            stop(self.layout, instance)
+            if sha256(self.layout.initrd.read_bytes()) != sha256(current):
+                raise ValidationError("The boot image changed during preflight. Retry after updates finish.")
             _, config_snapshot = self._config_for_operation(instance)
             host_info: Optional[Dict] = None
+            self._manager_touched = False
             request_staged = False
             target_was_rooted = (
                 state_data.get("instances", {})
@@ -333,35 +387,37 @@ class Pipeline:
             )
             success = False
             try:
-                self.log("==== STAGE (online preflight; no host patch yet) ====")
-                request_staged = True
+                self._phase("stage", "online preflight; no host patch yet")
+                state_data["transaction"] = {"phase": "staging", "instance": instance.name,
+                                             "settings": config_snapshot}
+                self.state.save(state_data)
                 with AdbSession(self.layout, self.log) as adb:
                     self._online_stage_request(adb, instance, payload)
-                stop(self.layout)
+                    request_staged = True
+                stop(self.layout, instance)
 
-                self.log("==== PREP (offline, backed up + validated initramfs) ====")
+                self._phase("prep", "offline, backed up + validated initramfs")
+                if file_sha256(self.layout.initrd) != sha256(current):
+                    raise ValidationError("The boot image changed after preflight.")
                 host_info = self._host_patch(payload, state_data)
                 self.log(f"[+] PREP complete: {host_info['patched_sha256']}")
 
-                self.log("==== DATA (per-instance early-boot Magisk bootstrap) ====")
+                self._phase("data", "per-instance early-boot Magisk bootstrap")
                 state_data["transaction"]["phase"] = "bootstrapping-instance"
                 self.state.save(state_data)
                 with AdbSession(self.layout, self.log) as adb:
                     adb.wait_for_instance(instance, timeout=self.timeout)
                     su_id, version = self._wait_for_magisk(adb)
                     self.log(f"[+] Magisk initialized: {version}; {su_id}")
-                    self.log("==== CLEAN (remove all temporary bootstrap state) ====")
+                    self._phase("clean", "remove all temporary bootstrap state")
                     self._clean_online(adb)
-                stop(self.layout)
+                stop(self.layout, instance)
 
-                self.log("==== FINALIZE (BlueStacks built-in root OFF) ====")
-                config = BlueStacksConfig(self.layout.conf)
-                updates = config.root_updates(instance.name, False)
-                updates["bst.enable_adb_access"] = "1"
-                config.set_many(updates)
+                self._phase("finalize", "BlueStacks built-in root OFF")
+                self._config_for_operation(instance)
                 self.log("[+] FINALIZE complete")
 
-                self.log("==== VERIFY (cold boot) ====")
+                self._phase("verify", "cold boot")
                 with AdbSession(self.layout, self.log) as adb:
                     result = self._verify_with_adb(
                         adb,
@@ -369,6 +425,7 @@ class Pipeline:
                         launch_first=True,
                         package_name=payload.package_name,
                     )
+                self._restore_adb(instance, config_snapshot)
                 state_data.setdefault("instances", {})[instance.name] = {
                     "rooted": True,
                     "display_name": instance.display_name,
@@ -381,8 +438,10 @@ class Pipeline:
                 self.state.save(state_data)
                 success = True
                 return result
-            except Exception as original:
-                stop(self.layout)
+            except (Exception, KeyboardInterrupt) as original:
+                stop(self.layout, instance)
+                request_staged = request_staged or self._manager_touched
+                self._phase("rollback", "Restoring the previous settings and boot image")
                 rollback_info = host_info or self._transaction_initrd(state_data)
                 rollback_failures: List[str] = []
 
@@ -421,13 +480,16 @@ class Pipeline:
                         rollback_failures.append(f"request cleanup: {exc}")
 
                 try:
-                    self._restore_config(config_snapshot)
+                    BlueStacksConfig(self.layout.instance_conf(instance.name)).set_many(config_snapshot)
                 except Exception as exc:
                     rollback_failures.append(f"config rollback: {exc}")
 
                 if rollback_failures:
                     state_data["transaction"] = {
+                        **state_data.get("transaction", {}),
                         "phase": "rollback-incomplete",
+                        "instance": instance.name,
+                        "settings": config_snapshot,
                         "errors": rollback_failures,
                     }
                     self.state.save(state_data)
@@ -440,7 +502,7 @@ class Pipeline:
                 raise
             finally:
                 if not success:
-                    stop(self.layout)
+                    stop(self.layout, instance)
 
     @staticmethod
     def _classify_su_inventory(inventory: str) -> List[str]:
@@ -565,9 +627,9 @@ done'''
             f"-a ! -e {UNROOT_DONE} && echo REQUESTS_CLEAN",
             check=False,
         )
-        config = BlueStacksConfig(self.layout.conf)
+        config = BlueStacksConfig(self.layout.instance_conf(instance.name))
         root_value = config.get(f"bst.instance.{instance.name}.enable_root_access")
-        global_root = config.get("bst.feature.rooting", "0")
+        global_root = BlueStacksConfig(self.layout.conf).get("bst.feature.rooting", "0")
         failures = []
         if "uid=0" not in su_id:
             failures.append(f"su did not return uid 0: {su_id}")
@@ -606,12 +668,8 @@ done'''
 
     def verify(self, instance_name: Optional[str]) -> VerifyResult:
         instance = select_instance(self.layout, instance_name)
-        with self.state.lock():
-            stop(self.layout)
-            config = BlueStacksConfig(self.layout.conf)
-            updates = {"bst.enable_adb_access": "1"}
-            updates.update(config.root_updates(instance.name, False))
-            config.set_many(updates)
+        with self._operation(), self._connection(instance):
+            self._phase("verify", "cold boot")
             with AdbSession(self.layout, self.log) as adb:
                 return self._verify_with_adb(adb, instance, launch_first=True)
 
@@ -626,11 +684,8 @@ done'''
                 .get("package_name", DEFAULT_MAGISK_PACKAGE)
             )
         package_name = validate_package_name(package_name)
-        stop(self.layout)
-        config = BlueStacksConfig(self.layout.conf)
-        updates = {"bst.enable_adb_access": "1"}
-        updates.update(config.root_updates(instance.name, False))
-        config.set_many(updates)
+        stop(self.layout, instance)
+        self._config_for_operation(instance)
         hook_available = is_patched(self.layout.initrd.read_bytes())
         try:
             if hook_available:
@@ -645,7 +700,7 @@ done'''
                     if "UNROOT_REQUEST_OK" not in staged:
                         raise CommandError("could not stage the per-instance unroot request")
                     time.sleep(2)
-                stop(self.layout)
+                stop(self.layout, instance)
 
             with AdbSession(self.layout, self.log) as adb:
                 adb.wait_for_instance(instance, timeout=self.timeout)
@@ -676,7 +731,7 @@ done'''
                 if "CLEAN" not in remains:
                     raise ValidationError("unroot request marker was not consumed")
         finally:
-            stop(self.layout)
+            stop(self.layout, instance)
         if hook_available:
             self.log(f"[+] {instance.name} unrooted; Magisk data and manager removed")
         else:
@@ -687,7 +742,7 @@ done'''
 
     def unroot(self, instance_name: Optional[str]) -> None:
         instance = select_instance(self.layout, instance_name)
-        with self.state.lock():
+        with self._operation():
             state_data = self.state.load()
             recorded = (
                 state_data.get("instances", {})
@@ -699,12 +754,14 @@ done'''
                     "this instance is recorded as rooted but the managed host hook "
                     "is absent; privileged cleanup cannot be proved"
                 )
-            self._unroot_online(instance)
+            self._phase("unroot", "Removing Magisk and verifying cleanup")
+            with self._connection(instance):
+                self._unroot_online(instance)
             state_data.setdefault("instances", {}).setdefault(instance.name, {})["rooted"] = False
             self.state.save(state_data)
 
     def full_scrub(self) -> None:
-        with self.state.lock():
+        with self._operation(recovery=True):
             state_data = self.state.load()
             current = self.layout.initrd.read_bytes()
             patched = is_patched(current)
@@ -720,13 +777,38 @@ done'''
                         "proved for recorded rooted instance(s): " + ", ".join(recorded)
                     )
             instances = discover_instances(self.layout)
+            if processes(self.layout):
+                raise ValidationError(f"Close all {self.layout.title} instances before full restore.")
+            known = {i.name for i in instances}
+            if any(v.get("rooted") and k not in known for k, v in state_data["instances"].items()):
+                raise ValidationError("A recorded rooted instance is missing. Restore its disk first.")
+            if patched:
+                staged = self._transaction_initrd(state_data)
+                if staged and staged.get("patched_sha256") == sha256(current):
+                    state_data["initrd"] = staged
+                info = state_data.get("initrd", {})
+                if info.get("patched_sha256") and info["patched_sha256"] != sha256(current):
+                    raise ValidationError("The installed image has changed. Check recovery before restoring.")
+                if info.get("backup"):
+                    self._baseline_for_patch(current, True, state_data)
+                elif self.layout.product == "desktop":
+                    raise ValidationError("The Desktop recovery image is missing.")
+            interrupted = state_data.get("transaction", {})
+            for item in instances:
+                if interrupted.get("instance") == item.name:
+                    key = self.layout.adb_key(item.name)
+                    prior = interrupted.get("settings", {}).get(key)
+                    if prior in {"0", "1"}:
+                        BlueStacksConfig(self.layout.instance_conf(item.name)).set_many({key: prior})
+            start_digest = sha256(current)
             state_data["transaction"] = {"phase": "scrubbing-instances"}
             self.state.save(state_data)
             # Clean each initialized data disk while the gate is still available.
             # With a factory host, this still proves su is inactive and removes the app.
             for instance in instances:
-                self.log(f"[*] full scrub: cleaning {instance.name}")
-                self._unroot_online(instance)
+                self._phase("unroot", f"Cleaning {instance.display_name}")
+                with self._connection(instance):
+                    self._unroot_online(instance)
                 value = state_data.setdefault("instances", {}).setdefault(
                     instance.name, {}
                 )
@@ -734,10 +816,13 @@ done'''
                 value["display_name"] = instance.display_name
                 self.state.save(state_data)
             if patched:
+                self._phase("restore", "Restoring the original boot image")
                 state_data["transaction"]["phase"] = "restoring-host"
                 self.state.save(state_data)
-                stop(self.layout)
+                stop(self.layout, instance)
                 current = self.layout.initrd.read_bytes()
+                if sha256(current) != start_digest:
+                    raise ValidationError("The boot image changed during cleanup.")
                 info = state_data.get("initrd", {})
                 expected_patched = info.get("patched_sha256")
                 backup = Path(info["backup"]) if info.get("backup") else None
@@ -749,28 +834,21 @@ done'''
                 ):
                     clean = backup.read_bytes()
                     self.log("[*] restoring byte-exact pristine initramfs backup")
+                elif info.get("backup") or self.layout.product == "desktop":
+                    raise ValidationError("Factory backup changed during cleanup. Restore was stopped.")
                 else:
                     clean = unpatch_initrd(current)
                     self.log("[*] applying semantic managed-hook removal (backup not applicable)")
                 clean_sha = sha256(clean)
                 staged = self.state.stage_bytes(clean, f"initrd-clean-{clean_sha}.img")
-                privileged_replace(staged, self.layout.initrd, clean_sha, self.log)
-            stop(self.layout)
+                self._replace(staged, clean_sha, start_digest, self.state.backup_bytes(current), "restore")
+            stop(self.layout, instance)
             if is_patched(self.layout.initrd.read_bytes()):
                 raise ValidationError("full scrub verification failed: initramfs remains patched")
             state_data.pop("initrd", None)
             state_data["transaction"] = {"phase": "host-restored"}
             self.state.save(state_data)
 
-            config = BlueStacksConfig(self.layout.conf)
-            updates = {"bst.enable_adb_access": "1"}
-            if "bst.feature.rooting" in config.values:
-                updates["bst.feature.rooting"] = "0"
-            for instance in discover_instances(self.layout):
-                key = f"bst.instance.{instance.name}.enable_root_access"
-                if key in config.values:
-                    updates[key] = "0"
-            config.set_many(updates)
             state_data.pop("transaction", None)
             self.state.save(state_data)
             self.log(

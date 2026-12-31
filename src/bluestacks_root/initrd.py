@@ -270,7 +270,21 @@ def inspect_initrd(data: bytes) -> Tuple[Archive, InitrdImage]:
     return archive, image
 
 
-def patch_initrd(data: bytes, payload: MagiskPayload) -> bytes:
+def desktop_init_import(imports: str, guest_image: str) -> str:
+    """Match exactly one Android import to the actual installed guest image."""
+    candidates = []
+    for line in imports.splitlines():
+        match = re.fullmatch(r"\s*import\s+(/init\.([A-Za-z][A-Za-z0-9_-]*)\.rc)\s*", line)
+        if match and re.fullmatch(re.escape(match[2]) + r"[0-9]*", guest_image, re.I):
+            candidates.append(match[1])
+    if len(candidates) != 1:
+        raise ValidationError("Cannot identify one Desktop startup file for the installed guest image")
+    return candidates[0]
+
+
+def patch_initrd(data: bytes, payload: MagiskPayload, *, init_import: str = "/init.bst.rc") -> bytes:
+    if not re.fullmatch(r"/init\.[A-Za-z][A-Za-z0-9_-]*\.rc", init_import):
+        raise ValidationError("Unexpected Android init import")
     archive, image = inspect_initrd(data)
     stage2 = archive.require("boot/stage2.sh")
     archive.replace_data("boot/stage2.sh", _patch_stage2(stage2.data))
@@ -279,7 +293,8 @@ def patch_initrd(data: bytes, payload: MagiskPayload) -> bytes:
     archive.remove_tree("boot/bsr")
     archive.ensure_dir("boot/bsr", 0o755)
     archive.ensure_dir("boot/bsr/payload", 0o700)
-    archive.upsert_file("boot/bsr/early.sh", EARLY_HOOK, 0o700)
+    early = EARLY_HOOK.replace(b"/init.bst.rc", init_import.encode("ascii"))
+    archive.upsert_file("boot/bsr/early.sh", early, 0o700)
     archive.upsert_file("boot/bsr/magisk_boot.sh", MAGISK_BOOT, 0o700)
     archive.upsert_file("boot/bsr/magisk.rc", MAGISK_RC, 0o600)
     for name, contents in sorted(payload.files.items()):

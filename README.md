@@ -1,67 +1,64 @@
-# blueStackRoot for macOS
+# BlueStacks Root for Mac
 
-A macOS-native adaptation of `blueStackRoot.cmd` for BlueStacks Air. It preserves the original Prep → Data → Clean → Finalize → Verify behavior, per-instance Magisk gate, per-instance undo, full host scrub, bundled Magisk payload, automatic discovery, and cold-boot verification. Windows antivirus/Defender handling is intentionally omitted.
+**[Download BlueStacks Root.app for Apple silicon](https://github.com/Jordan231111/BlueStacksRootMac/releases/latest/download/BlueStacksRoot-Mac-arm64.zip)** · [Release notes](https://github.com/Jordan231111/BlueStacksRootMac/releases/latest)
 
-The implementation does not whitelist BlueStacks versions. It discovers the app bundle, data directory, initialized instances, ADB/aapt tools, runtime ports, and active initramfs from bundle metadata and live/on-disk evidence. It then validates the initramfs structure before writing anything and aborts on an unknown layout.
+BlueStacks Root is a native SwiftUI app for Apple silicon Macs running macOS 13 or newer. It manages ARM64 Android instances in BlueStacks Air and BlueStacks Desktop. The app includes its Python engine and the Kitsune Magisk APK. End users need no Python, pip, Homebrew, Xcode or Terminal setup.
 
-## Requirements
+## Use the app
 
-- Apple-silicon Mac with an initialized BlueStacks Air instance
-- ARM64 Android guest (the bundled Magisk payload is ARM64)
-- Python 3.9+ for the source launcher, or the native one-file build from `make build`
-- Administrator authorization when installing or restoring the shared host initramfs hook
+1. Install BlueStacks and open each instance you want to manage at least once. Save your work and close the other instances of the same product.
+2. Extract `BlueStacksRoot-Mac-arm64.zip` and open **BlueStacks Root.app**.
+3. Find the instance by its product, display name and internal ID. Choose **Root** or **Verify** and review the confirmation. A single instance has its action directly on the main screen.
+4. Leave the window open through the restarts. If an image replacement is necessary, approve the named installation in the macOS dialog. The app never receives or saves your password.
+5. Look for the verified result. A recorded status reflects the last saved operation. **Verify** starts Android again and checks the current state. If ADB was off, BlueStacks may close again to restore that setting.
 
-BlueStacks’ own root setting stays off. The tool does not install a temporary `su`: an early PID 1 hook handles a shell-written request marker and enables Magisk only when that instance’s private data disk contains `/data/adb/.bsr_root`.
+Root changes Android's security model. Back up any important guest data before proceeding. The tool's boot image backup does not include your Android apps or personal files. Changes to an installation's shared boot image can affect all users of that installation. Root activation is scoped to each guest data disk. Copies of an already rooted disk can inherit its state.
 
-## Quick start
+### Opening the free build
 
-From this directory:
+The default ZIP contains an ad-hoc signed app. It has no verified publisher identity or Apple notarization. Gatekeeper may block an Internet download. Compare the ZIP's SHA-256 with the checksum supplied by a trusted release source. If you trust the build, follow [Apple's guidance on opening apps](https://support.apple.com/en-us/102445). On supported Macs, **System Settings → Privacy & Security** may offer **Open Anyway** after a blocked attempt. Managed Macs may restrict that choice. Leave system-wide security settings enabled.
 
-```sh
-./blueStackRoot.command doctor
-./blueStackRoot.command list
-./blueStackRoot.command root --instance Tiramisu64 --yes
-./blueStackRoot.command verify --instance Tiramisu64
-```
+## Undo and recovery
 
-Double-click `blueStackRoot.command` for the interactive menu. An internal name or exact display name is accepted by `--instance`; without it, the most recently used initialized instance is selected.
+- **More → Diagnostics** shows the exact app, disk, version, settings, image and APK hashes, recovery folder and recent operation messages. Review these details if a check fails.
+- **More → [installation and instance] → Unroot** removes that guest's Magisk manager, modules and scripts. Other instances can keep using the shared image.
+- **More → Restore all [product] instances** removes Magisk from every discovered instance of that installation and restores the original boot image. Close all its instances first. Review the names in the confirmation. This operation also removes modules and scripts.
+- If an operation stops midway, keep the recovery files. Review diagnostics and use the installation-specific restore when appropriate. A damaged backup or unexpected image stops the operation.
 
-Undo only one instance:
+Air keeps its existing records under `~/Library/Application Support/BlueStacksRootMac/`. Desktop uses `installations/<installation ID>/` below that directory. The two products have separate locks, transaction records, working files and backups. The first matching factory image is preserved across repeated operations. Older Air installations without a backup can use a structural removal of this tool's managed hook. That recovery cannot guarantee byte identity. Desktop requires a matching backup to restore a managed image.
 
-```sh
-./blueStackRoot.command unroot --instance Tiramisu64 --yes
-```
+## Command line
 
-Remove Magisk from every initialized instance and restore the shared host image:
+The standalone `dist/blueStackRoot.command` includes Python. Double-click it for the text menu or run it from Terminal. The source launcher `./blueStackRoot.command` requires Python 3.9 or newer. Both front ends use the same engine.
 
 ```sh
-./blueStackRoot.command full-scrub --yes
+./dist/blueStackRoot.command doctor
+./dist/blueStackRoot.command list
+./dist/blueStackRoot.command --product desktop status
+./dist/blueStackRoot.command --product desktop root --instance "My Desktop"
+./dist/blueStackRoot.command --product desktop verify --instance "My Desktop"
+./dist/blueStackRoot.command --product air unroot --instance "My Air"
+./dist/blueStackRoot.command --product air full-scrub
 ```
 
-`full-scrub` restores the original content-addressed backup when it matches the current installation. Otherwise it only performs a structurally verified removal of this project’s managed hook. It never blind-patches or removes an unknown modification.
+Use the internal ID or an exact, unique display name from `list`. The names above are examples. Ambiguous actions require a product or instance even with `--yes`. Run `doctor` before live operations. It validates installed components and the transformation in memory. It cannot establish root access without booting a guest.
 
-## Custom installs and payloads
+Global options precede the command. `--app` and `--data-dir` (or `BSR_APP` and `BSR_DATA_DIR`) select exact locations. Desktop derives its runtime and per-user disk directory from its launcher and rejects a conflicting machine data path. The CLI can override the bundled APK with `root --apk FILE` or one adjacent `Magisk*.apk`. The app always uses its embedded APK.
 
-Pass exact locations when automatic discovery is not appropriate:
+The CLI normally requests administrator approval via `sudo` for image changes. `--native` selects the macOS system dialog. It never falls back to Terminal after cancellation. `--events doctor` returns a versioned JSON inventory. The GUI sends the exact product, app, internal ID and inventory snapshot back to the engine. Event-mode changes require `--yes` and `--snapshot`. The engine checks the target again after acquiring the operation lock and emits progress, log and result or error events, one JSON object per line.
 
-```sh
-./blueStackRoot.command \
-  --app "/Applications/BlueStacks.app" \
-  --data-dir "/path/to/folder/containing/bluestacks.conf" \
-  doctor
-```
+## Development and packaging
 
-`BSR_APP` and `BSR_DATA_DIR` provide the same overrides. `root --apk /path/to/Magisk.apk` overrides the bundled APK; one adjacent `Magisk*.apk` is also recognized. Every APK is ZIP-tested, member-checked, ARM64 ELF-checked, package-name validated with BlueStacks’ bundled `aapt`, and SHA-256 recorded before use.
-
-## Build and recovery
+Use an Apple silicon Mac with Xcode, a native build interpreter and PyInstaller 6. Install build dependencies in the development environment with `python3 -m pip install -e '.[build]'`.
 
 ```sh
 make check
 make build
-./dist/blueStackRoot.command doctor
+(cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
-Backups and transaction state live in `~/Library/Application Support/BlueStacksRootMac/` with user-only permissions. A BlueStacks app update may replace its initramfs; rerun `doctor`, then `root`, so the new structure is validated and a new version-scoped factory baseline is captured.
+`make check` runs Python compilation, unit tests and the Swift protocol checks on macOS. `make build` creates the ad-hoc signed app, its ZIP, the standalone CLI and `SHA256SUMS` in ignored `dist/`. The build validates the app signature, extracts the ZIP, checks the signature again and runs the embedded engine with a system-only search path. `make cli` builds only the command-line program.
 
-See [parity details](docs/PARITY.md), the [test runbook](docs/TESTING.md), and
-the [exact live release results](docs/LIVE_RESULTS.md).
+Developer ID signing is optional. Set `BSR_SIGN_IDENTITY` for a signed build. To submit the release to Apple, also set `BSR_NOTARY_PROFILE` to a configured Keychain profile and run `make release`. This explicitly uploads the signed archive, staples and validates the ticket, and rebuilds the ZIP. Keep credentials and machine state outside the repository.
+
+See [test results and remaining checks](docs/TESTING.md), [implementation notes](docs/PARITY.md) and [the original Air test run](docs/LIVE_RESULTS.md).

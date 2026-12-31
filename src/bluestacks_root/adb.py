@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import re
 import socket
+import subprocess
 import time
-from typing import Callable, Iterable, List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
 from .commands import run
 from .config import BlueStacksConfig
 from .errors import CommandError
-from .lifecycle import instance_pid, launch
+from .lifecycle import instance_pid, instance_pids, launch
 from .models import BlueStacksLayout, Instance
 
 
@@ -65,7 +66,7 @@ class AdbSession:
         ports = []
         # Re-read runtime status each pass; BlueStacks may update it after launch.
         try:
-            config = BlueStacksConfig(self.layout.conf)
+            config = BlueStacksConfig(self.layout.instance_conf(instance.name))
             prefix = f"bst.instance.{instance.name}."
             for key in ("status.adb_port", "adb_port"):
                 try:
@@ -80,16 +81,17 @@ class AdbSession:
             if value:
                 ports.append(value)
 
-        pid = instance_pid(self.layout, instance.name)
-        if pid:
+        listeners = set()
+        for pid in instance_pids(self.layout, instance):
             output = run(
                 ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"],
                 check=False,
                 timeout=10,
             ).stdout or ""
             for match in re.finditer(r"TCP\s+(?:\[[^]]+\]|[^: ]+):(\d+)\s+\(LISTEN\)", output):
-                ports.append(int(match.group(1)))
-        return list(dict.fromkeys(ports))
+                listeners.add(int(match.group(1)))
+        # A stale config may point at a different product's live ADB endpoint.
+        return [port for port in dict.fromkeys(ports) if port in listeners]
 
     def _state(self, serial: str) -> str:
         result = self._run(["-s", serial, "get-state"], check=False, timeout=5)
@@ -118,6 +120,7 @@ class AdbSession:
         timeout: float = 300,
         launch_first: bool = True,
     ) -> str:
+        self.serial = None
         if launch_first:
             self.log(f"[*] launching instance {instance.name}")
             launch(self.layout, instance.name)
@@ -127,50 +130,60 @@ class AdbSession:
         last = "no ADB candidates"
         while time.monotonic() - started < timeout:
             elapsed = time.monotonic() - started
-            if instance_pid(self.layout, instance.name) is None and elapsed > 35 and not relaunched:
+            if (launch_first and elapsed > 35 and not relaunched
+                    and instance_pid(self.layout, instance) is None):
                 self.log(f"[~] {instance.name} exited before ADB was ready; relaunching once")
                 launch(self.layout, instance.name)
                 relaunched = True
             ports = self._candidate_ports(instance)
             for port in ports:
                 serial = f"127.0.0.1:{port}"
-                self._run(["connect", serial], check=False, timeout=5)
-                state = self._state(serial)
-                if state != "device":
-                    self._repair(serial)
+                try:
+                    self._run(["connect", serial], check=False, timeout=8)
                     state = self._state(serial)
-                if state != "device":
-                    last = f"{serial} state={state or 'unavailable'}"
-                    continue
-                boot = self._run(
-                    ["-s", serial, "shell", "getprop", "sys.boot_completed"],
-                    check=False,
-                    timeout=10,
-                ).stdout or ""
-                if "1" not in [line.strip() for line in boot.splitlines()]:
-                    last = f"{serial} connected; Android still booting"
-                    continue
-                if not self._is_bluestacks(serial):
-                    last = f"{serial} is not a BlueStacks guest"
-                    continue
-                self.serial = serial
-                # Require three consecutive shell responses; adbd can restart late in boot.
-                stable = 0
-                for _ in range(15):
-                    ping = self._run(
-                        ["-s", serial, "shell", "echo", "BSR_READY"],
+                    if state != "device":
+                        self._repair(serial)
+                        state = self._state(serial)
+                    if state != "device":
+                        last = f"{serial} state={state or 'unavailable'}"
+                        continue
+                    boot = self._run(
+                        ["-s", serial, "shell", "getprop", "sys.boot_completed"],
                         check=False,
                         timeout=10,
                     ).stdout or ""
-                    if "BSR_READY" in ping:
-                        stable += 1
-                        if stable == 3:
-                            self.log(f"[+] booted and ADB-stable: {serial}")
-                            return serial
-                    else:
-                        stable = 0
-                        self._repair(serial)
-                    time.sleep(1)
+                    if "1" not in [line.strip() for line in boot.splitlines()]:
+                        last = f"{serial} connected; Android still booting"
+                        continue
+                    if not self._is_bluestacks(serial):
+                        last = f"{serial} is not a BlueStacks guest"
+                        continue
+                    # Require three consecutive shell responses; adbd can restart late in boot.
+                    stable = 0
+                    for _ in range(15):
+                        ping = self._run(
+                            ["-s", serial, "shell", "echo", "BSR_READY"],
+                            check=False,
+                            timeout=10,
+                        ).stdout or ""
+                        if "BSR_READY" in ping:
+                            stable += 1
+                            if stable == 3:
+                                if port not in self._candidate_ports(instance):
+                                    raise CommandError("The selected VM lost its ADB connection")
+                                self.serial = serial
+                                self.log(f"[+] booted and ADB-stable: {serial}")
+                                return serial
+                        else:
+                            stable = 0
+                            self._repair(serial)
+                        time.sleep(1)
+                except CommandError as exc:
+                    # A port can start listening before adbd accepts commands.
+                    # Only retry transport/readiness probes, never guest writes.
+                    if not isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                        raise
+                    last = f"{serial} still starting"
             if time.monotonic() - last_progress >= 30:
                 self.log(f"[~] waiting for {instance.name}: {elapsed:.0f}s ({last})")
                 last_progress = time.monotonic()
