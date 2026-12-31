@@ -95,3 +95,38 @@ full scrub are pending for release qualification on this build.
 ### Distribution limits
 
 The default artifacts use ad-hoc signatures. This development Mac had Gatekeeper assessments disabled before testing. No system security setting was changed for the test. The local assessment result cannot establish how a quarantined download opens elsewhere. Separate testing on a clean Mac with default Gatekeeper, no development tools or external Python, and an Internet-downloaded ZIP is still needed. Developer ID signing, Apple notarization and biometric approval were not tested. Authorization denial and cancellation at the system prompt were simulated in unit tests.
+
+## KitsuneMagisk Next 0.1.1 · Initial Desktop test
+
+The supplied APK (SHA-256 `95b3ab9a3a50fd775972128ff633519553a8fba3c7b0a3cc34c026b604bb3fc7`) declares manager code 31036 and Magisk compatibility code 31100. Python 3.9 and 3.11 each passed 44 tests with the installed-Air fixture skipped. Swift checks passed.
+
+On Desktop 16.0.7.7001 (Android 16 ARM64), the first run started the daemon but failed the bare `su -c id` check. Cleanup restored the previous image byte for byte. Using the APK's BusyBox for the private worker mount fixed startup.
+
+The rebuilt app's engine rooted `Baklava64_u1` and passed cold verification. `su -c id` returned UID 0, the versions matched the declared app and compatibility codes, and no competing or bootstrap `su` was present. Both built-in root settings and ADB were off afterward. The installed payload matched the supplied APK and the original factory backup remained intact. This initial run covered one Desktop. The expanded checks below supersede its shorter provider inventory.
+
+## December 31, 2026 · Release 0.3.0
+
+Tested on macOS 26.7.3, BlueStacks Desktop 16.0.7.7001, Android 16 ARM64 and the same KitsuneMagisk Next 0.1.1 APK. Air was not installed for this run.
+
+The earlier inventory missed the vendor helper under `/system/xbin/bstk/su`. The stock file was visible to the ordinary ADB shell even with both BlueStacks root settings off. Its alternate path under `/boot/android/android/system` resolved to the same device and inode. Three process snapshots found no active copy. These observations do not prove that the vendor executable ever granted root.
+
+| Check | Result |
+| --- | --- |
+| Automated tests | Python 3.9.6 and 3.11.16 each passed 54 tests. The installed-Air fixture skipped. Swift protocol and confirmation checks passed. |
+| Offline removal | The live helper hash matched the offline regular ARM64 file. A separate QEMU extraction confirmed eight changed ext4 blocks and one fewer file. QEMU and read-only filesystem checks passed. |
+| Original Desktop | Both shared images were replaced with verified files. After cold boot, the shell returned UID 0, and the running daemon, manager and data version checks passed. |
+| Provider inventory | Only `/system/xbin/su` and `/debug_ramdisk/su` remained. Both were links to Magisk with matching contents. Neither vendor path, the BusyBox alias nor an active vendor helper was found. |
+| Fresh guest isolation | While the original stayed rooted, a new Desktop had neither a working shell `su` nor a Magisk manager. The vendor file was absent. |
+| Future instances | The packaged engine rooted the fresh guest without backup images or a host write, passed cold verification and then successfully unrooted it. The disposable instance was removed. |
+| Recovery | On private copies of the two real disks, the restore workflow returned the boot and system images byte for byte to their originals. The test substituted guest cleanup and used the actual replacement script with unprivileged copies. |
+| Packaging | The two tools extracted from the packaged engine passed code-signature checks and successfully cleaned an isolated copy of the factory system disk. The embedded APK matched the input. |
+| After backup removal | The packaged verifier cold-booted the original Desktop, confirmed Kitsune Next, restored ADB to off and left no pending transaction. Full factory restore was disabled. |
+
+The checks cover the specified paths and a process snapshot. They do not certify all Android processes or other BlueStacks layouts. System-image cleanup was not live-tested on Air. The distribution limitations from 0.2.0 still apply.
+
+### Release checksums
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Apple silicon ZIP | `bf0b459a340450680d50a5c80d0b0d2d1222f20b183cf2b9e0a3e8ac7328815b` |
+| Private engine and standalone command | `273b847f4619dbaade532f77722a21b3b15b0334997cfd79e8a8d0e4e8059a8c` |

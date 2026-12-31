@@ -16,11 +16,9 @@ from .commands import run
 
 APK_MAP = {
     "lib/arm64-v8a/libbusybox.so": "busybox",
-    "lib/arm64-v8a/libmagisk64.so": "magisk64",
     "lib/arm64-v8a/libmagiskboot.so": "magiskboot",
     "lib/arm64-v8a/libmagiskinit.so": "magiskinit",
     "lib/arm64-v8a/libmagiskpolicy.so": "magiskpolicy",
-    "lib/armeabi-v7a/libmagisk32.so": "magisk32",
     "assets/stub.apk": "stub.apk",
     "assets/util_functions.sh": "util_functions.sh",
     "assets/boot_patch.sh": "boot_patch.sh",
@@ -30,7 +28,6 @@ APK_MAP = {
 
 REQUIRED = {
     "busybox",
-    "magisk64",
     "magiskboot",
     "magiskinit",
     "magiskpolicy",
@@ -85,7 +82,17 @@ def extract_magisk(apk_path: Path, aapt: Path) -> MagiskPayload:
             if bad:
                 raise ValidationError(f"Magisk APK has a corrupt member: {bad}")
             names = set(archive.namelist())
-            for source, target in APK_MAP.items():
+            # Kitsune Next uses the same filename in each ABI directory.
+            cores = [name for name in ("magisk64", "magisk")
+                     if f"lib/arm64-v8a/lib{name}.so" in names]
+            if len(cores) != 1:
+                raise ValidationError("Expected exactly one ARM64 Magisk executable")
+            core = cores[0]
+            core32 = "magisk32" if core == "magisk64" else "magisk"
+            members = dict(APK_MAP)
+            members[f"lib/arm64-v8a/lib{core}.so"] = core
+            members[f"lib/armeabi-v7a/lib{core32}.so"] = "magisk32"
+            for source, target in members.items():
                 if source in names:
                     files[target] = archive.read(source)
     except zipfile.BadZipFile as exc:
@@ -97,7 +104,7 @@ def extract_magisk(apk_path: Path, aapt: Path) -> MagiskPayload:
     empty = sorted(name for name, contents in files.items() if not contents)
     if empty:
         raise ValidationError("Magisk APK contains empty members: " + ", ".join(empty))
-    for name in ("busybox", "magisk64", "magiskboot", "magiskinit", "magiskpolicy"):
+    for name in ("busybox", core, "magiskboot", "magiskinit", "magiskpolicy"):
         _validate_arm64_elf(name, files[name])
     if not zipfile.is_zipfile(_BytesPath(files["stub.apk"])):
         raise ValidationError("Magisk stub.apk is damaged")

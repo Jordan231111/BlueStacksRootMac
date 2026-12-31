@@ -5,13 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from .config import BlueStacksConfig
 from .discovery import discover_installations, discover_instances
 from .errors import BlueStacksRootError, DiscoveryError, ValidationError
-from .initrd import is_patched, patch_initrd, sha256
+from .initrd import EARLY_HOOK, MAGISK_BOOT, inspect_initrd, is_patched, patch_initrd, sha256
 from .models import BlueStacksLayout, Instance
 from .payload import extract_magisk
 from .pipeline import Pipeline
@@ -37,7 +38,12 @@ def _fingerprint(layout: BlueStacksLayout, instances: List[Instance], image: str
                       info.st_dev, info.st_ino, settings.get(layout.adb_key(instance.name)),
                       settings.get(f"bst.instance.{instance.name}.enable_root_access")])
     machine = BlueStacksConfig(layout.conf)
-    snapshot = [layout.identity, layout.version, disks, image, state, payload,
+    root = layout.initrd.parent / "Root.qcow2"
+    system = None
+    if root.exists():
+        attr = root.lstat()
+        system = (attr.st_dev, attr.st_ino, attr.st_size, attr.st_mtime_ns)
+    snapshot = [layout.identity, layout.version, disks, image, system, state, payload,
                 machine.get("bst.feature.rooting"), machine.get("bst.enable_adb_remote_access")]
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
@@ -61,8 +67,11 @@ def inspect_installation(layout: BlueStacksLayout, store: StateStore,
     staged = state.get("transaction", {}).get("initrd")
     if isinstance(staged, dict) and staged.get("patched_sha256") == digest:
         baseline = staged
+    # A deliberate purge retains just the identity of a verified installation.
+    # Missing or damaged backups without this explicit marker still fail closed.
+    discarded = baseline.get("backup_discarded") is True and not baseline.get("backup")
     if managed and layout.product == "desktop" and (
-        not baseline.get("backup") or baseline.get("patched_sha256") != digest
+        (not discarded and not baseline.get("backup")) or baseline.get("patched_sha256") != digest
         or baseline.get("path") != str(layout.initrd)
     ):
         raise ValidationError("This Desktop image has no matching recovery record. Check the backup folder.")
@@ -80,6 +89,18 @@ def inspect_installation(layout: BlueStacksLayout, store: StateStore,
         or machine.require("bst.enable_adb_remote_access") != "0"
     ):
         raise ValidationError("Disable built-in root and remote debugging in Desktop first.")
+    different_payload = bool(
+        managed and payload_hash and baseline.get("payload_sha256")
+        and baseline["payload_sha256"] != payload_hash
+        and any(item.get("rooted") for item in state["instances"].values())
+    )
+    needs_cleanup = False
+    if managed:
+        archive, _ = inspect_initrd(contents)
+        early = archive.require("boot/bsr/early.sh").data
+        normalized = re.sub(rb"/init\.[A-Za-z][A-Za-z0-9_-]*\.rc", b"/init.bst.rc", early)
+        needs_cleanup = (normalized != EARLY_HOOK or
+                         archive.require("boot/bsr/magisk_boot.sh").data != MAGISK_BOOT)
     targets = []
     for instance in instances:
         config = BlueStacksConfig(layout.instance_conf(instance.name))
@@ -93,8 +114,8 @@ def inspect_installation(layout: BlueStacksLayout, store: StateStore,
         recorded = record.get("rooted")
         if recorded is not None and not isinstance(recorded, bool):
             raise ValidationError("Unrecognized instance recovery status")
-        action = "verify" if managed and recorded is True else "root"
-        if recovery:
+        action = "verify" if managed and recorded is True and not needs_cleanup else "root"
+        if recovery or different_payload:
             action = "review"
         targets.append(Target(layout, instance, store, {
             "product": layout.product, "title": layout.title, "version": layout.version,
@@ -107,7 +128,8 @@ def inspect_installation(layout: BlueStacksLayout, store: StateStore,
             "adbEnabled": adb == "1", "builtInRoot": built_in == "1" or machine.get("bst.feature.rooting") == "1",
             "recorded": recorded, "lastVerified": record.get("verified_at") if recorded else None,
             "action": action, "recovery": recovery,
-            "canRestore": managed or recovery,
+            "canRestore": (managed or recovery) and not discarded,
+            "backupDiscarded": discarded, "differentPayload": different_payload,
             "canUnroot": managed and not recovery and recorded is not False,
         }))
     return targets

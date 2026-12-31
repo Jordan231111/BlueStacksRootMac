@@ -4,11 +4,13 @@ struct Target: Decodable, Identifiable, Sendable {
     let id, snapshot, product, title, version, app, name, display: String
     let image, imageHash, payloadHash, data, configuration, state, abi, action: String
     let port, lastVerified: Int?
+    let backupDiscarded, differentPayload: Bool?
     let recorded: Bool?
     let managed, adbEnabled, builtInRoot, recovery, canRestore, canUnroot: Bool
 
     var status: String {
         if recovery { return "Recovery needed" }
+        if differentPayload == true { return "Previous Magisk build" }
         if recorded == true { return managed ? "Rooted at last check" : "Image replaced" }
         if recorded == false { return "Previously unrooted" }
         return managed ? "Unknown" : "Factory image"

@@ -228,11 +228,17 @@ struct Diagnostics: View {
                     ForEach(model.issues, id: \.self) { report($0) }
                     ForEach(model.targets) { t in
                         Text("\(t.title) · \(t.name)").font(.headline)
+                        if t.backupDiscarded == true {
+                            Text("Factory backups were deleted. You can still verify, root or unroot individual instances.")
+                        }
+                        if t.differentPayload == true {
+                            Text("Unroot all instances using the previous build before installing Kitsune Next.")
+                        }
                         if t.recovery {
                             Text("A transaction is pending. Review its status before restoring this installation.")
                         }
                         report(details(t))
-                        if FileManager.default.fileExists(atPath: t.state) {
+                        if t.backupDiscarded != true && FileManager.default.fileExists(atPath: t.state) {
                             Button("Show recovery folder") {
                                 NSWorkspace.shared.open(URL(fileURLWithPath: t.state, isDirectory: true))
                             }

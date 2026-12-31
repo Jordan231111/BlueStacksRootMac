@@ -12,7 +12,7 @@ from bluestacks_root import cli, discovery, engine, lifecycle
 from bluestacks_root.adb import AdbSession
 from bluestacks_root.config import BlueStacksConfig
 from bluestacks_root.errors import CommandError, DiscoveryError, ValidationError
-from bluestacks_root.initrd import desktop_init_import, inspect_initrd, patch_initrd
+from bluestacks_root.initrd import desktop_init_import, inspect_initrd, patch_initrd, sha256
 from bluestacks_root.payload import MagiskPayload
 from bluestacks_root.pipeline import Pipeline
 from bluestacks_root.state import StateStore
@@ -139,6 +139,37 @@ class ProductTests(unittest.TestCase):
             engine.execute(target, "verify", self.apk)
         stop.assert_not_called()
 
+    def test_unchanged_image_remains_usable_after_explicit_backup_disposal(self):
+        target = self.scan()[1]
+        layout = target.layout
+        image = patch_initrd(layout.initrd.read_bytes(), self.payload, init_import="/init.example.rc")
+        layout.initrd.write_bytes(image)
+        state = {
+            "schema": 1, "instances": {"Dual": {"rooted": True}},
+            "initrd": {"path": str(layout.initrd), "app_version": layout.version,
+                       "patched_sha256": sha256(image), "payload_sha256": self.payload.apk_sha256},
+        }
+        target.store.save(state)
+        with self.assertRaisesRegex(ValidationError, "recovery record"):
+            engine.inspect_installation(layout, target.store, self.apk)
+        state["initrd"]["backup_discarded"] = True
+        target.store.save(state)
+        row, = engine.inspect_installation(layout, target.store, self.apk)
+        self.assertEqual(row.report["action"], "verify")
+        self.assertFalse(row.report["canRestore"])
+        pipeline = Pipeline(layout, target.store, log=lambda _: None)
+        pipeline.init_import = "/init.example.rc"
+        with patch("bluestacks_root.pipeline.privileged_replace") as replace:
+            self.assertTrue(pipeline._host_patch(self.payload, state)["reused"])
+            with self.assertRaisesRegex(ValidationError, "deleted"):
+                pipeline.full_scrub()
+            replace.assert_not_called()
+        self.assertFalse((target.store.root / "backups").exists())
+        state["initrd"]["patched_sha256"] = "f" * 64
+        target.store.save(state)
+        with self.assertRaises(ValidationError):
+            engine.inspect_installation(layout, target.store, self.apk)
+
     def test_desktop_config_restores_adb_on_failure_and_success(self):
         air, target = self.scan()
         before = [path.read_bytes() for path in (air.layout.conf, target.layout.conf, self.local)]
@@ -178,6 +209,18 @@ class ProductTests(unittest.TestCase):
             with self.assertRaises(CommandError):
                 lifecycle.stop(target.layout, target.instance)
             kill.assert_not_called()
+
+    def test_desktop_launch_matches_hub_runtime_and_guest(self):
+        _, t = self.scan()
+        with patch.object(lifecycle, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, str(self.home) + "/\n"),
+            subprocess.CompletedProcess([], 0, "")
+        ]) as invoke:
+            lifecycle.launch(t.layout, t.instance.name)
+        self.assertEqual(invoke.call_args[0][0], [
+            "/usr/bin/open", "-na", self.desktop, "--args", "--player", "--guest",
+            f"--runtime-dir={self.home}/bst-run", "--present=embed", "--vm=Dual"
+        ])
 
     def test_port_must_belong_to_the_selected_player(self):
         _, target = self.scan()

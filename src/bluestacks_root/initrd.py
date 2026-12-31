@@ -110,6 +110,11 @@ if [ -f "$REQ" ]; then
 fi
 
 if [ -f "$FLAG" ]; then
+    # BlueStacks populates this optional BusyBox applet afresh on every boot.
+    # Never unlink a real file or a different provider's link.
+    if [ -L /boot/bin/su ] && [ "$("$BB" readlink /boot/bin/su)" = /boot/bin/busybox ]; then
+        "$BB" rm -f /boot/bin/su || exit 1
+    fi
     # Self-heal missing data files after an interrupted update.
     if ! bsr_payload_ok; then
         bsr_log "Magisk data incomplete; repairing atomically"
@@ -133,19 +138,41 @@ MAGISK_BOOT = r'''#!/boot/bin/sh
 M=/boot/bsr/payload
 T=/sbin
 [ -d "$T" ] || T=/debug_ramdisk
+legacy=
+[ ! -x "$M/magisk64" ] || legacy=--auto-selinux
 
 case "$1" in
   post-fs-data)
     "$M/magiskpolicy" --live --magisk 2>/dev/null
-    "$M/magisk64" --auto-selinux --setup-sbin "$M" "$T" 2>/dev/null
-    "$T/magisk" --auto-selinux --post-fs-data 2>/dev/null
+    if [ -n "$legacy" ]; then
+        "$M/magisk64" --auto-selinux --setup-sbin "$M" "$T" 2>/dev/null
+    else
+        # Kitsune Next no longer has --setup-sbin. Use its RAM-only layout.
+        BB=$M/busybox
+        umask 022
+        "$BB" mount -t tmpfs -o mode=0755 magisk "$T" || exit 1
+        for f in magisk magisk32 magiskpolicy busybox stub.apk; do
+            [ "$f" != magisk32 ] || [ -f "$M/$f" ] || continue
+            "$BB" cp "$M/$f" "$T/$f" && "$BB" chmod 0755 "$T/$f" || exit 1
+        done
+        "$BB" ln -s ./magisk "$T/su" || exit 1
+        "$BB" ln -s ./magisk "$T/resetprop" || exit 1
+        "$BB" ln -s ./magiskpolicy "$T/supolicy" || exit 1
+        "$BB" mkdir -p "$T/.magisk/device" "$T/.magisk/worker" || exit 1
+        "$BB" mount -t tmpfs -o mode=0755 magisk "$T/.magisk/worker" || exit 1
+        "$BB" mount --make-private "$T/.magisk/worker" || exit 1
+        : > "$T/.magisk/config"
+        export MAGISKTMP="$T"
+        MAKEDEV=1 "$T/magisk" --preinit-device || [ "$?" = 1 ] || exit 1
+    fi
+    "$T/magisk" $legacy --post-fs-data 2>/dev/null
     ;;
   service)
-    "$T/magisk" --auto-selinux --service 2>/dev/null
+    "$T/magisk" $legacy --service 2>/dev/null
     ;;
   boot-complete)
     mkdir -p /data/adb/magisk
-    "$T/magisk" --auto-selinux --boot-complete 2>/dev/null
+    "$T/magisk" $legacy --boot-complete 2>/dev/null
     "$T/magisk" --sqlite 'REPLACE INTO policies (uid,policy,until,logging,notification) VALUES(2000,2,0,0,0)' 2>/dev/null
     if [ $? -eq 0 ]; then
         touch /data/adb/.bsr_policy_set
@@ -153,7 +180,7 @@ case "$1" in
     fi
     ;;
   zygote-restart)
-    "$T/magisk" --auto-selinux --zygote-restart 2>/dev/null
+    "$T/magisk" $legacy --zygote-restart 2>/dev/null
     ;;
 esac
 exit 0
@@ -300,9 +327,9 @@ def patch_initrd(data: bytes, payload: MagiskPayload, *, init_import: str = "/in
     for name, contents in sorted(payload.files.items()):
         mode = 0o644 if name == "stub.apk" else 0o700
         archive.upsert_file(f"boot/bsr/payload/{name}", contents, mode)
-    archive.upsert_file(
-        "boot/bsr/payload/config", b"SYSTEMMODE=true\nRECOVERYMODE=false\n", 0o700
-    )
+    # Next uses the initramfs directly, not its separate system-mode installer.
+    config = b"" if "magisk" in payload.files else b"SYSTEMMODE=true\n"
+    archive.upsert_file("boot/bsr/payload/config", config + b"RECOVERYMODE=false\n", 0o700)
     payload_names = sorted({*payload.files, "config"})
     archive.upsert_file(
         "boot/bsr/payload/.bsr_manifest",

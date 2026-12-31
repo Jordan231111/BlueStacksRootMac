@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
 import signal
 import time
@@ -110,7 +111,14 @@ def stop(layout: BlueStacksLayout, instance: Optional[Instance] = None,
 
 def launch(layout: BlueStacksLayout, instance: str) -> None:
     if layout.product == "desktop":
-        args = ["--player", "--guest", "--present=embed", f"--vm={instance}"]
+        # Use Hub's per-user player directory even when the bundled engine has
+        # a private extraction directory and no inherited TMPDIR.
+        temp = run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], timeout=5).stdout.strip()
+        runtime = Path(temp) / "bst-run"
+        if (not runtime.is_absolute() or runtime.is_symlink() or
+                (runtime.exists() and (not runtime.is_dir() or runtime.stat().st_uid != os.getuid()))):
+            raise CommandError("Cannot identify the current user's Desktop runtime directory.")
+        args = ["--player", "--guest", f"--runtime-dir={runtime}", "--present=embed", f"--vm={instance}"]
     else:
         args = ["--instance", instance]
     result = run(["/usr/bin/open", "-na", layout.app, "--args", *args],

@@ -6,7 +6,9 @@ import copy
 from dataclasses import dataclass
 from contextlib import contextmanager
 from pathlib import Path
+import os
 import re
+import shutil
 import time
 from typing import Dict, Iterator, List, Optional, Tuple
 
@@ -18,14 +20,15 @@ from .initrd import desktop_init_import, is_patched, patch_initrd, sha256, unpat
 from .lifecycle import stop, processes
 from .models import BlueStacksLayout, Instance
 from .payload import MagiskPayload, extract_magisk, validate_package_name
-from .state import StateStore, file_sha256, privileged_replace
+from .state import StateStore, SystemChange, file_sha256, privileged_replace
+from .system_image import inspect_qcow, stage_cleanup
 
 
 ROOT_REQUEST = "/data/local/tmp/.bsr_root_request"
 UNROOT_REQUEST = "/data/local/tmp/.bsr_unroot_request"
 UNROOT_DONE = "/data/local/tmp/.bsr_unroot_done"
 ROOT_FLAG = "/data/adb/.bsr_root"
-DEFAULT_MAGISK_PACKAGE = "io.github.huskydg.magisk"
+DEFAULT_MAGISK_PACKAGE = "io.github.jordan231111.magisk"
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,7 @@ class Pipeline:
         self.preflight = preflight
         self.progress = progress
         self.init_import = "/init.bst.rc"
+        self.vendor_hash: Optional[str] = None
         self._manager_touched = False
 
     def _phase(self, name: str, detail: str) -> None:
@@ -103,12 +107,12 @@ class Pipeline:
             self._restore_adb(instance, snapshot)
 
     def _replace(self, path: Path, digest: str, before: str, backup: Path,
-                 operation: str = "install") -> None:
+                 operation: str = "install", system: Optional[SystemChange] = None) -> None:
         if processes(self.layout):
             raise ValidationError("The selected installation restarted. The boot image was not replaced.")
         privileged_replace(path, self.layout.initrd, digest, self.log,
                            before_sha256=before, backup=backup, native=self.native_authorization,
-                           product=self.layout.product, operation=operation)
+                           product=self.layout.product, operation=operation, system=system)
 
     def _baseline_for_patch(
         self, current: bytes, was_patched: bool, state_data: Dict
@@ -146,14 +150,52 @@ class Pipeline:
         baseline = unpatch_initrd(current) if was_patched else current
         return baseline, self.state.backup_bytes(baseline)
 
+    def _restore_system(self, info: Dict) -> Optional[SystemChange]:
+        disk = self.layout.initrd.parent / "Root.qcow2"
+        if not info:
+            return None
+        if (not all(isinstance(info.get(k), str) for k in ("backup", "base_sha256", "clean_sha256"))
+                or info.get("path") != str(disk) or disk.is_symlink()):
+            raise ValidationError("Recovery record does not match this system disk")
+        current = file_sha256(disk)
+        if current == info["base_sha256"]:
+            return None
+        if current != info["clean_sha256"]:
+            raise ValidationError("The system image changed independently. Restore stopped.")
+        original = Path(info["backup"])
+        if (original != self.state.root / "system" / f"{info['base_sha256']}.qcow2"
+                or original.resolve() != original or file_sha256(original) != info["base_sha256"]):
+            raise ValidationError("The original system image backup failed verification")
+        saved = self.state.root / "system" / f"{current}.qcow2"
+        if not saved.exists():
+            with disk.open("rb") as src, saved.open("xb") as dst:
+                shutil.copyfileobj(src, dst, 2**20)
+                dst.flush()
+                os.fsync(dst.fileno())
+        if saved.is_symlink() or file_sha256(saved) != current:
+            raise ValidationError("Could not preserve the current system image for rollback")
+        return original, saved, current, info["base_sha256"]
+
     def _host_patch(self, payload: MagiskPayload, state_data: Dict) -> Dict:
         current = self.layout.initrd.read_bytes()
         was_patched = is_patched(current)
-        pristine, backup = self._baseline_for_patch(current, was_patched, state_data)
-        previous_backup = self.state.backup_bytes(current)
         patched = patch_initrd(current, payload, init_import=self.init_import)
         patched_sha = sha256(patched)
+        if was_patched and current == patched and not self.vendor_hash:
+            self.log("[+] Reusing the verified boot image without a host write")
+            return {"reused": True, "patched_sha256": patched_sha}
+        pristine, backup = self._baseline_for_patch(current, was_patched, state_data)
+        previous_backup = self.state.backup_bytes(current)
         staged = self.state.stage_bytes(patched, f"initrd-{patched_sha}.img")
+        change = None
+        if self.vendor_hash:
+            self._phase("system", "Checking and removing the BlueStacks vendor su")
+            disk = self.layout.initrd.parent / "Root.qcow2"
+            change = stage_cleanup(disk, self.state.root / "system", self.vendor_hash)
+            state_data["transaction"]["system"] = {
+                "path": str(disk), "backup": str(change[1]),
+                "base_sha256": change[2], "clean_sha256": change[3],
+            }
         info = {
             "app_version": self.layout.version,
             "path": str(self.layout.initrd),
@@ -168,8 +210,14 @@ class Pipeline:
         state_data["transaction"] = {**state_data.get("transaction", {}),
                                      "phase": "installing-host-patch", "initrd": info}
         self.state.save(state_data)
-        if sha256(current) != patched_sha:
-            self._replace(staged, patched_sha, sha256(current), previous_backup)
+        try:
+            if sha256(current) != patched_sha or change:
+                self._replace(staged, patched_sha, sha256(current), previous_backup, system=change)
+            if change:
+                state_data["system"] = state_data["transaction"]["system"]
+        finally:
+            if change:
+                change[0].unlink(missing_ok=True)
         if not is_patched(self.layout.initrd.read_bytes()):
             raise ValidationError("installed initramfs does not contain the managed hook")
         state_data["initrd"] = {
@@ -181,23 +229,42 @@ class Pipeline:
         self.state.save(state_data)
         return info
 
-    def _rollback_host_transaction(self, info: Dict) -> None:
+    def _rollback_host_transaction(self, info: Dict, system: Optional[Dict] = None) -> None:
+        if info.get("reused"):
+            return
+        disk_change = self._restore_system(system or {})
         backup = Path(info["previous_backup"])
         expected = info["previous_sha256"]
         if not backup.is_file() or file_sha256(backup) != expected:
             raise ValidationError(
                 "cannot roll back: pre-transaction initramfs backup is missing or damaged"
             )
-        if file_sha256(self.layout.initrd) != expected:
-            current = self.layout.initrd.read_bytes()
-            if sha256(current) != info["patched_sha256"]:
+        current = self.layout.initrd.read_bytes()
+        if sha256(current) != expected or disk_change:
+            if sha256(current) not in {expected, info["patched_sha256"]}:
                 raise ValidationError("The installation changed. Refusing to overwrite a different image.")
-            self._replace(backup, expected, info["patched_sha256"], self.state.backup_bytes(current), "rollback")
+            self._replace(backup, expected, sha256(current), self.state.backup_bytes(current),
+                          "rollback", disk_change)
         restored_patched = is_patched(self.layout.initrd.read_bytes())
         if restored_patched != bool(info["was_patched"]):
             raise ValidationError(
                 "rollback verification failed: pre-transaction hook state was not restored"
             )
+
+    @staticmethod
+    def _vendor_identity(adb: AdbSession) -> Optional[str]:
+        # Match the exact vendor file, not the Magisk link in /system/xbin.
+        probe = adb.shell(
+            "f=/system/xbin/bstk/su; if [ -L \"$f\" ]; then echo unknown; "
+            "elif [ -f \"$f\" ]; then sha256sum \"$f\"; "
+            "elif [ ! -e \"$f\" ]; then echo absent; else echo unknown; fi"
+        ).strip()
+        if probe == "absent":
+            return None
+        match = re.fullmatch(r"([0-9a-f]{64})\s+/system/xbin/bstk/su", probe)
+        if not match:
+            raise ValidationError("Could not safely identify the vendor su file")
+        return match[1]
 
     def _online_stage_request(
         self, adb: AdbSession, instance: Instance, payload: MagiskPayload
@@ -218,6 +285,13 @@ class Pipeline:
                 raise ValidationError("The imported Desktop startup file is missing")
             patch_initrd(self.layout.initrd.read_bytes(), payload, init_import=self.init_import)
             self.log(f"[+] Confirmed Desktop startup import {self.init_import}")
+        self.vendor_hash = self._vendor_identity(adb)
+        if self.vendor_hash:
+            disk = self.layout.initrd.parent / "Root.qcow2"
+            if disk.is_symlink() or not disk.is_file():
+                raise ValidationError("Cannot identify the shared BlueStacks system disk")
+            with disk.open("rb") as source:
+                inspect_qcow(source)
         self.log("[*] installing Magisk manager APK")
         self._manager_touched = True
         self.log(f"    {adb.install(payload.apk_path)}")
@@ -465,7 +539,9 @@ class Pipeline:
                 if rollback_info:
                     try:
                         self.log("[~] restoring the exact pre-transaction initramfs")
-                        self._rollback_host_transaction(rollback_info)
+                        self._rollback_host_transaction(
+                            rollback_info, state_data.get("transaction", {}).get("system")
+                        )
                     except Exception as exc:
                         rollback_failures.append(f"host rollback: {exc}")
 
@@ -513,9 +589,11 @@ class Pipeline:
                 continue
             path, kind = parts[:2]
             target = parts[2] if len(parts) == 3 else ""
-            if kind == "link" and "magisk" not in target:
-                stray.append(path)
-            elif kind == "file":
+            if kind != "link" or target not in {
+                "magisk", "./magisk", "/system/bin/magisk", "/system/xbin/magisk",
+                "/debug_ramdisk/magisk", "/sbin/magisk", "/vendor/bin/magisk",
+                "/product/bin/magisk", "/system_ext/bin/magisk",
+            }:
                 stray.append(path)
         return stray
 
@@ -536,6 +614,7 @@ class Pipeline:
             r"(?m)^MAGISK_VER='([^']+)'$", databin_report
         )
         util_code_match = re.search(r"(?m)^MAGISK_VER_CODE=(\d+)$", databin_report)
+        manager_code = re.search(r"(?m)^KITSUNE_APP_VERSION_CODE=(\d+)$", databin_report)
         app_name_match = re.search(r"(?m)^\s*versionName=(\S+)\s*$", package_report)
         app_code_match = re.search(r"(?m)^\s*versionCode=(\d+)\b", package_report)
         daemon_match = re.fullmatch(
@@ -558,12 +637,9 @@ class Pipeline:
             app_name_match.group(1),
             daemon_match.group(1),
         }
-        codes = {
-            util_code_match.group(1),
-            app_code_match.group(1),
-            daemon_match.group(2),
-        }
-        if len(versions) != 1 or len(codes) != 1:
+        # Next publishes a separate app version code and Magisk compatibility code.
+        if (len(versions) != 1 or util_code_match.group(1) != daemon_match.group(2)
+                or (manager_code or util_code_match).group(1) != app_code_match.group(1)):
             failures.append(
                 "manager environment version mismatch "
                 f"(databin={util_name_match.group(1)}/{util_code_match.group(1)}, "
@@ -601,7 +677,7 @@ done
 for f in busybox magiskboot magiskinit magiskpolicy; do
   test -x /data/adb/magisk/$f || echo NOT_EXECUTABLE:$f
 done
-grep -E "^MAGISK_VER(_CODE)?=" /data/adb/magisk/util_functions.sh 2>/dev/null' ''',
+grep -E "^(MAGISK_VER(_CODE)?|KITSUNE_APP_VERSION_CODE)=" /data/adb/magisk/util_functions.sh 2>/dev/null' ''',
             check=False,
         ).strip()
         package_report = adb.shell(
@@ -609,13 +685,50 @@ grep -E "^MAGISK_VER(_CODE)?=" /data/adb/magisk/util_functions.sh 2>/dev/null' '
             "grep -E 'versionCode=|versionName=' | head -n 2",
             check=False,
         ).strip()
-        inventory_command = r'''for f in /system/bin/su /system/xbin/su /sbin/su /vendor/bin/su /odm/bin/su /system_ext/bin/su /product/bin/su /debug_ramdisk/su; do
-  if [ -L "$f" ]; then echo "$f|link|$(readlink "$f")";
-  elif [ -e "$f" ]; then echo "$f|file|";
-  fi;
-done'''
-        inventory = adb.shell(inventory_command, check=False).strip()
+        inventory_command = r"""su -c '
+BB=/boot/bsr/payload/busybox
+core=/boot/bsr/payload/magisk
+[ -f "$core" ] || core=/boot/bsr/payload/magisk64
+test -x "$core" || exit 1
+check_su() {
+  f=$1
+  if [ -L "$f" ]; then
+    dest=$("$BB" readlink "$f") || exit 1
+    if "$BB" cmp -s "$core" "$f"; then echo "$f|link|$dest"; else echo "$f|foreign|$dest"; fi
+  elif [ -e "$f" ]; then echo "$f|file|"; fi
+}
+for f in /system/xbin/bstk/su /boot/android/android/system/xbin/bstk/su /boot/bin/su; do
+  if [ -e "$f" ] || [ -L "$f" ]; then echo "$f|vendor|"; fi
+done
+for dir in /system /system_ext /product /odm /vendor /vendor_dlkm /apex /sbin /debug_ramdisk /boot /data/adb /data/local/bin /data/local/tmp; do
+  [ -d "$dir" ] || continue
+  found=$("$BB" find "$dir" \( -name su -o -name .su -o -name daemonsu -o -name bsr_su \)) || exit 1
+  while IFS= read -r f; do
+    [ -z "$f" ] || check_su "$f"
+  done <<END_PATHS
+$found
+END_PATHS
+done
+for exe in /proc/[0-9]*/exe; do
+  dest=$("$BB" readlink "$exe" 2>/dev/null) || continue
+  case "$dest" in */bstk/su|*/bstk/su\ \(deleted\)|*/bsr_su|*/daemonsu) echo "$dest|process|" ;; esac
+done
+echo INVENTORY_OK' """
+        inventory = adb.shell(inventory_command, timeout=60).strip()
+        if not inventory.endswith("INVENTORY_OK") or "|link|" not in inventory:
+            raise ValidationError("Could not verify the complete su inventory")
+        inventory = inventory[:-len("INVENTORY_OK")].strip()
         stray = self._classify_su_inventory(inventory)
+        if self._vendor_identity(adb):
+            stray.append("/system/xbin/bstk/su")
+        # Check the ordinary shell's resolution, independently of root's PATH.
+        shell_su = adb.shell("command -v su").strip()
+        if not any(line.startswith(shell_su + "|link|") for line in inventory.splitlines()):
+            stray.append(f"unverified shell provider {shell_su}")
+        if "KITSUNE_APP_VERSION_CODE=" in databin_report:
+            running = adb.shell("magisk -v; magisk -V").strip().splitlines()
+            if len(running) != 2 or f"{running[0]} ({running[1]})" != version:
+                raise ValidationError("The running Magisk daemon does not match the installed binary")
         markers = adb.shell(
             "su -c 'test -f /data/adb/.bsr_root && echo FLAG_OK; "
             "test -f /data/adb/.bsr_policy_set && echo POLICY_OK; "
@@ -661,9 +774,10 @@ done'''
         self.log(f"  magisk -c      : {version}")
         self.log(f"  manager package: {package}")
         self.log("  manager environment: complete; app/databin/daemon versions aligned")
+        self.log("  su providers   : " + ", ".join(inventory.splitlines()))
         self.log("  competing su   : none")
         self.log("  bootstrap trace: none")
-        self.log("[+] VERIFY PASS: Magisk is the sole root; built-in root is off; no bootstrap traces")
+        self.log("[+] VERIFY PASS: only Magisk su found in checked paths; built-in root is off")
         return VerifyResult(serial, version, su_id, inventory, package)
 
     def verify(self, instance_name: Optional[str]) -> VerifyResult:
@@ -763,6 +877,8 @@ done'''
     def full_scrub(self) -> None:
         with self._operation(recovery=True):
             state_data = self.state.load()
+            if state_data.get("initrd", {}).get("backup_discarded"):
+                raise ValidationError("Factory backups were deleted. Per-instance unroot remains available.")
             current = self.layout.initrd.read_bytes()
             patched = is_patched(current)
             if not patched:
@@ -794,6 +910,10 @@ done'''
                 elif self.layout.product == "desktop":
                     raise ValidationError("The Desktop recovery image is missing.")
             interrupted = state_data.get("transaction", {})
+            system = interrupted.get("system") or state_data.get("system")
+            disk_restore = self._restore_system(system or {})
+            if system:
+                state_data["system"] = system
             for item in instances:
                 if interrupted.get("instance") == item.name:
                     key = self.layout.adb_key(item.name)
@@ -806,6 +926,8 @@ done'''
             # Clean each initialized data disk while the gate is still available.
             # With a factory host, this still proves su is inactive and removes the app.
             for instance in instances:
+                if not patched and state_data["instances"].get(instance.name, {}).get("rooted") is False:
+                    continue
                 self._phase("unroot", f"Cleaning {instance.display_name}")
                 with self._connection(instance):
                     self._unroot_online(instance)
@@ -819,7 +941,7 @@ done'''
                 self._phase("restore", "Restoring the original boot image")
                 state_data["transaction"]["phase"] = "restoring-host"
                 self.state.save(state_data)
-                stop(self.layout, instance)
+                stop(self.layout)
                 current = self.layout.initrd.read_bytes()
                 if sha256(current) != start_digest:
                     raise ValidationError("The boot image changed during cleanup.")
@@ -841,11 +963,17 @@ done'''
                     self.log("[*] applying semantic managed-hook removal (backup not applicable)")
                 clean_sha = sha256(clean)
                 staged = self.state.stage_bytes(clean, f"initrd-clean-{clean_sha}.img")
-                self._replace(staged, clean_sha, start_digest, self.state.backup_bytes(current), "restore")
-            stop(self.layout, instance)
+                self._replace(staged, clean_sha, start_digest, self.state.backup_bytes(current),
+                              "restore", disk_restore)
+            elif disk_restore:
+                current_copy = self.state.backup_bytes(current)
+                self._replace(current_copy, start_digest, start_digest, current_copy,
+                              "restore", disk_restore)
+            stop(self.layout)
             if is_patched(self.layout.initrd.read_bytes()):
                 raise ValidationError("full scrub verification failed: initramfs remains patched")
             state_data.pop("initrd", None)
+            state_data.pop("system", None)
             state_data["transaction"] = {"phase": "host-restored"}
             self.state.save(state_data)
 

@@ -11,7 +11,7 @@ import re
 import stat
 from pathlib import Path
 import tempfile
-from typing import Dict, Iterator, Optional
+from typing import Dict, Iterator, Optional, Tuple
 
 from .commands import run
 from .models import BlueStacksLayout
@@ -89,7 +89,9 @@ class StateStore:
                 or not isinstance(data.get("instances"), dict)
                 or not all(isinstance(x, dict) for x in data["instances"].values())
                 or not isinstance(data.get("initrd", {}), dict)
-                or not isinstance(data.get("transaction", {}), dict)):
+                or not isinstance(data.get("system", {}), dict)
+                or not isinstance(data.get("transaction", {}), dict)
+                or not isinstance(data.get("transaction", {}).get("system", {}), dict)):
             raise ValidationError(f"unsupported state file schema: {self.path}")
         if self.layout:
             location = data.get("initrd", {}).get("path")
@@ -141,7 +143,7 @@ class StateStore:
 def ensure_sudo(log=print) -> None:
     if run(["/usr/bin/sudo", "-n", "true"], check=False, timeout=5).returncode == 0:
         return
-    log("[*] Administrator authorization is required only to replace BlueStacks' initramfs.")
+    log("[*] Administrator authorization is required only to replace verified BlueStacks images.")
     # In a normal .command/Terminal run this inherits the user's TTY and sudo displays its own prompt.
     result = run(["/usr/bin/sudo", "-v"], check=False, timeout=180, capture=False)
     if result.returncode != 0:
@@ -152,25 +154,46 @@ def ensure_sudo(log=print) -> None:
 # positional parameters. Never execute a staged file, the engine, or the UI as root.
 _REPLACE_SCRIPT = r"""
 set -eu
+hash() {
+    result=$(/usr/bin/openssl dgst -sha256 -r < "$1") || exit 1
+    printf '%s' "${result%% *}"
+}
+prepare() {
 src=$1
 dst=$2
 backup=$3
-hash() {
-    result=$(/usr/bin/shasum -a 256 < "$1") || exit 1
-    printf '%s' "${result%% *}"
-}
 test -f "$dst" && test ! -L "$dst" || exit 1
 test "$(hash "$backup")" = "$4"
 test "$(hash "$src")" = "$5"
 test "$(/usr/bin/stat -f '%u:%g:%Lp:%i' "$dst")" = "$6:$7:$8:$9"
 tmp=$(/usr/bin/mktemp "$dst.bsr.XXXXXXXX")
-trap '/bin/rm -f "$tmp"' EXIT
+if [ -z "$first" ]; then first=$tmp; else second=$tmp; fi
 /usr/bin/install -o "$6" -g "$7" -m "$8" "$src" "$tmp"
 test "$(hash "$tmp")" = "$5"
 test "$(hash "$dst")" = "$4"
 test ! -L "$dst"
-/bin/mv -f "$tmp" "$dst"
-test "$(hash "$dst")" = "$5"
+}
+commit() {
+test ! -L "$2"
+test "$(/usr/bin/stat -f '%u:%g:%Lp:%i' "$2")" = "$6:$7:$8:$9"
+/bin/mv -f "$ready" "$2"
+test "$(hash "$2")" = "$5"
+}
+first=
+second=
+trap 'if [ -n "$first" ]; then /bin/rm -f "$first"; fi; if [ -n "$second" ]; then /bin/rm -f "$second"; fi' EXIT
+test "$#" = 9 || test "$#" = 18 || exit 1
+prepare "$@"
+if [ "$#" = 18 ]; then
+    prepare "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" "${17}" "${18}"
+fi
+ready=$first
+commit "$@"
+if [ "$#" = 18 ]; then
+    shift 9
+    ready=$second
+    commit "$@"
+fi
 """
 
 _AUTHORIZE = """on run argv
@@ -183,12 +206,12 @@ _AUTHORIZE = """on run argv
 end run"""
 
 
-def privileged_replace(
-    source: Path, destination: Path, expected_sha256: str, log=print, *,
-    before_sha256: str, backup: Path, native: bool = False, product: str = "air",
-    operation: str = "install",
-) -> None:
-    if (not re.fullmatch(r"initrd[A-Za-z0-9_.-]*\.img", destination.name)
+SystemChange = Tuple[Path, Path, str, str]  # staged file, backup, old and new SHA-256
+
+
+def _replacement_args(source: Path, destination: Path, expected_sha256: str,
+                      before_sha256: str, backup: Path) -> list:
+    if (not re.fullmatch(r"(?:initrd[A-Za-z0-9_.-]*\.img|Root\.qcow2)", destination.name)
             or destination.parent.name != "img" or destination.resolve() != destination
             or source.resolve() != source or backup.resolve() != backup):
         raise ValidationError("Refusing an unexpected or redirected image path")
@@ -202,18 +225,36 @@ def privileged_replace(
         if not path.is_file() or file_sha256(path) != digest:
             raise ValidationError(f"Image changed or failed its SHA-256 check: {path}")
     if before_sha256 == expected_sha256:
+        return []
+    return [source, destination, backup, before_sha256, expected_sha256,
+            before.st_uid, before.st_gid, f"{stat.S_IMODE(before.st_mode):o}", before.st_ino]
+
+
+def privileged_replace(
+    source: Path, destination: Path, expected_sha256: str, log=print, *,
+    before_sha256: str, backup: Path, native: bool = False, product: str = "air",
+    operation: str = "install", system: Optional[SystemChange] = None,
+) -> None:
+    if not re.fullmatch(r"initrd[A-Za-z0-9_.-]*\.img", destination.name):
+        raise ValidationError("Unexpected boot image filename")
+    params = _replacement_args(source, destination, expected_sha256, before_sha256, backup)
+    if system:
+        staged, prior, old, new = system
+        params.extend(_replacement_args(staged, destination.parent / "Root.qcow2", new, old, prior))
+    if not params:
         return
     if product not in {"air", "desktop"} or operation not in {"install", "restore", "rollback"}:
         raise ValidationError("Unexpected image operation")
     args = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/bin/sh", "-c",
-            _REPLACE_SCRIPT, "BlueStacksRoot", source, destination, backup,
-            before_sha256, expected_sha256, before.st_uid, before.st_gid,
-            f"{stat.S_IMODE(before.st_mode):o}", before.st_ino]
+            _REPLACE_SCRIPT, "BlueStacksRoot", *params]
     if native:
-        log("[*] Waiting for macOS authorization to replace the backed-up boot image")
+        log("[*] Waiting for macOS authorization to replace the backed-up images")
         name = "BlueStacks Desktop" if product == "desktop" else "BlueStacks Air"
         change = "update" if operation == "install" else "restore"
         explanation = f"BlueStacks Root needs approval to {change} the {name} boot image. The current image is backed up."
+        if system:
+            explanation = (f"BlueStacks Root needs approval to {change} the shared {name} images "
+                           "for all instances, including the vendor su file. Backups verified.")
         result = run(["/usr/bin/osascript", "-e", _AUTHORIZE, explanation, *args], check=False)
     else:
         ensure_sudo(log)
@@ -222,5 +263,6 @@ def privileged_replace(
         if "-128" in (result.stdout or ""):
             raise CommandError("Administrator approval was cancelled.")
         raise CommandError("macOS denied the request or the boot image changed. Check recovery before retrying.")
-    if file_sha256(destination) != expected_sha256:
-        raise ValidationError("Installed boot image failed its SHA-256 check")
+    if file_sha256(destination) != expected_sha256 or (
+            system and file_sha256(destination.parent / "Root.qcow2") != system[3]):
+        raise ValidationError("Installed BlueStacks image failed its SHA-256 check")

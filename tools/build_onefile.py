@@ -54,6 +54,15 @@ def build_native(output: Path, identity: str = "") -> str:
     """Build a Mach-O executable that does not require an installed Python."""
 
     _validate_inputs()
+    from build_fs_tools import OUT, SOURCE as FS_SOURCE, build_tools
+
+    fs_tools = build_tools()
+    bundled = "bluestacks_root/_bundled"
+    extras = []
+    for binary in fs_tools.values():
+        extras.extend(["--add-binary", f"{binary}:{bundled}"])
+    for path in (OUT / FS_SOURCE, OUT / "NOTICE", ROOT / "tools/build_fs_tools.py"):
+        extras.extend(["--add-data", f"{path}:{bundled}/e2fsprogs"])
     environment = os.environ.copy()
     # A stale user-site backport (notably `typing`) can poison an otherwise
     # healthy PyInstaller installation. Release builds use only the selected
@@ -98,6 +107,7 @@ def build_native(output: Path, identity: str = "") -> str:
             str(SOURCE),
             "--add-data",
             f"{APK}:bluestacks_root/_bundled",
+            *extras,
             "--distpath",
             str(dist),
             "--workpath",

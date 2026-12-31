@@ -21,14 +21,14 @@ struct Request: Identifiable {
         let description: String
         switch command {
         case "root":
-            description = "Back up the shared boot image and install Magisk for this instance. Android will restart several times. macOS may request administrator approval."
+            description = "Install Kitsune Next for this instance. If present, BlueStacks’ built-in su will be removed from the shared system image for all instances. Changed images are backed up. Android will restart and macOS may request approval."
         case "verify":
             description = "Restart this instance to check Magisk, root access and the built-in root settings."
         case "unroot":
             description = "Restart this instance and remove Magisk, including its modules and scripts. The shared boot image stays in place."
         default:
             let names = affected.map(\.display).joined(separator: ", ")
-            return "Remove Magisk and its modules from all \(affected.count) instances in this installation and restore the shared boot image. This affects \(names). Close these instances first. macOS may request administrator approval."
+            return "Remove Magisk and its modules from all \(affected.count) instances in this installation and restore the original shared images, including any removed BlueStacks su. This affects \(names). Close these instances first. macOS may request administrator approval."
         }
         return "\(target.title) · \(target.name)\n\n\(description) The previous ADB setting will be restored."
     }
@@ -107,6 +107,7 @@ final class Model: ObservableObject {
             let titles = [
                 "stage": "Checking Android and preparing Magisk",
                 "prep": "Backing up the boot image",
+                "system": "Checking the shared disk for BlueStacks su",
                 "data": "Starting Android with Magisk",
                 "clean": "Removing temporary files",
                 "finalize": "Checking BlueStacks settings",

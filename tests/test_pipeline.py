@@ -48,6 +48,24 @@ class PipelinePureTests(unittest.TestCase):
             Pipeline._classify_su_inventory(inventory),
         )
 
+    def test_vendor_paths_foreign_binaries_and_running_helpers_fail(self):
+        for line in ("/system/xbin/bstk/su|vendor|", "/boot/bin/su|link|/boot/bin/busybox",
+                     "/vendor/bin/su|foreign|./magisk", "/data/local/tmp/su|link|./not-magisk",
+                     "/system/xbin/bstk/su (deleted)|process|"):
+            self.assertEqual([line.split("|")[0]], Pipeline._classify_su_inventory(line))
+
+    def test_ambiguous_vendor_file_is_never_silently_removed(self):
+        from unittest.mock import Mock
+        adb = Mock()
+        adb.shell.return_value = "absent"
+        self.assertIsNone(Pipeline._vendor_identity(adb))
+        adb.shell.return_value = "a" * 64 + "  /system/xbin/bstk/su"
+        self.assertEqual(Pipeline._vendor_identity(adb), "a" * 64)
+        for value in ("", "unknown", "permission denied", "a" * 64 + "  /system/xbin/su"):
+            adb.shell.return_value = value
+            with self.assertRaises(ValidationError):
+                Pipeline._vendor_identity(adb)
+
     def test_manager_environment_requires_aligned_versions(self):
         databin = "MAGISK_VER='31.0-kitsune'\nMAGISK_VER_CODE=31000"
         package = "versionCode=31000 minSdk=23\nversionName=31.0-kitsune"
@@ -64,6 +82,16 @@ class PipelinePureTests(unittest.TestCase):
         )
         self.assertTrue(any("incomplete" in item for item in failures))
         self.assertTrue(any("mismatch" in item for item in failures))
+
+    def test_kitsune_next_checks_both_version_codes(self):
+        daemon = "example:MAGISK:R (31100)"
+        databin = "MAGISK_VER='example'\nMAGISK_VER_CODE=31100\nKITSUNE_APP_VERSION_CODE=31036"
+        app = "versionName=example\nversionCode=31036"
+        verify = Pipeline._manager_environment_failures
+        self.assertEqual([], verify(daemon, databin, app))
+        self.assertTrue(verify(daemon, databin, app.replace("31036", "31100")))
+        self.assertTrue(verify(daemon.replace("31100", "31036"), databin, app))
+        self.assertTrue(verify(daemon, databin, app.replace("example", "different")))
 
     def test_repatch_preserves_first_byte_exact_factory_baseline(self):
         clean = self._clean_initrd()

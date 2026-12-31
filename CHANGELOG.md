@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 - 2026-12-31
+
+- Bundled KitsuneMagisk Next 0.1.1.
+- Removed the BlueStacks `su` helper from supported shared images during rooting and the extra BusyBox `su` link on rooted guests.
+- Expanded cold-boot checks to verify the active daemon, shell command, binary contents and competing root helpers.
+- Reuse verified images when rooting another instance, without another host write or administrator prompt.
+
 ## 0.2.0 - 2026-12-31
 
 - Manage BlueStacks Desktop (Android 16) and BlueStacks Air in one native Mac app. Python and Magisk are included.

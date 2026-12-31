@@ -157,6 +157,10 @@ class Output:
                     if item["payloadHash"]:
                         print(f"  APK       {item['payloadHash']}")
                         print("  Structural checks passed")
+                    if item["differentPayload"]:
+                        print("  Unroot instances using the previous Magisk build before upgrading.")
+                    if item["backupDiscarded"]:
+                        print("  Factory backup deleted. Full restore is unavailable.")
                     if item["recovery"]:
                         print("  An operation was interrupted. Review recovery before continuing.")
             recorded = {True: "rooted", False: "clean", None: "unknown"}[item["recorded"]]
@@ -180,9 +184,11 @@ def _perform(args, out: Output, target: Target, action: str, apk: Path) -> int:
         raise ValidationError("Event-mode operations require --yes and a confirmed --snapshot")
     label = f"{target.layout.title} / {target.instance.display_name} ({target.instance.name})"
     if action == "full-scrub":
-        prompt = f"Remove Magisk and its modules from ALL {target.layout.title} instances and restore the boot image?"
+        prompt = f"Remove Magisk and its modules from ALL {target.layout.title} instances and restore the original shared images?"
     else:
         prompt = f"{action.capitalize()} {label}? This restarts the selected instance."
+        if action == "root":
+            prompt += " The vendor su, if present, will be removed from the shared system image for all instances."
     direct_verify = action == "verify" and args.command == "verify"
     if not args.yes and not direct_verify and not _confirm(prompt):
         return 0

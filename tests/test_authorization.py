@@ -81,6 +81,27 @@ class AuthorizationTests(unittest.TestCase):
             self.replace()
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS system utilities")
+    def test_both_images_are_verified_before_either_is_replaced(self):
+        root = self.target.with_name("Root.qcow2")
+        root.write_bytes(b"original")
+        script = state._AUTHORIZE.replace(" with prompt explanation with administrator privileges", "")
+        cmd = ["/usr/bin/osascript", "-e", script, "test", "/usr/bin/env", "-i",
+               "PATH=/usr/bin:/bin", "/bin/sh", "-c", state._REPLACE_SCRIPT, "test"]
+        for path in (self.target, root):
+            before = path.stat()
+            cmd.extend([self.staged, path, self.backup, self.old, self.new,
+                        str(before.st_uid), str(before.st_gid), f"{before.st_mode & 0o777:o}",
+                        str(before.st_ino)])
+        root.write_bytes(b"changed")
+        self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+        self.assertEqual(self.target.read_bytes(), b"original")
+        root.write_bytes(b"original")
+        subprocess.run(cmd, check=True, capture_output=True)
+        for path in (self.target, root):
+            self.assertEqual(path.read_bytes(), b"replacement")
+        self.assertEqual(len(list(root.parent.iterdir())), 2)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS system utilities")
     def test_actual_script_unprivileged_in_disposable_folder(self):
         # Exercise AppleScript quoting and the complete replacement, omitting
         # administrator approval and using only the test user's own files.
